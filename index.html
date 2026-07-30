@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Plate Flow</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%23e8384c'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%23b8202f'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <canvas id="stage"></canvas>
+
+    <header class="hud hud-tl">
+      <span class="title">Plate&nbsp;Flow</span>
+      <span class="sub">hover to displace &middot; scroll to resize the brush &middot; drag to orbit</span>
+    </header>
+
+    <div class="hud hud-bl brush">
+      <div class="brush-row">
+        <span class="brush-label">brush</span>
+        <span class="brush-value" id="brushValue">7</span>
+        <span class="brush-unit">plates</span>
+      </div>
+      <div class="brush-bar"><i id="brushFill"></i></div>
+    </div>
+
+    <aside class="panel" id="panel">
+      <button class="panel-toggle" id="panelToggle" aria-expanded="true">controls</button>
+      <div class="panel-body" id="panelBody">
+        <label class="ctl">
+          <span>plates</span>
+          <input type="range" id="count" min="8" max="96" step="1" value="20" />
+          <output id="countOut">20</output>
+        </label>
+        <label class="ctl">
+          <span>spread</span>
+          <input type="range" id="spread" min="0.14" max="1.2" step="0.01" value="0.42" />
+          <output id="spreadOut">0.42</output>
+        </label>
+        <label class="ctl">
+          <span>curve</span>
+          <input type="range" id="curve" min="0" max="1" step="0.005" value="0.06" />
+          <output id="curveOut">0.06</output>
+        </label>
+        <label class="ctl">
+          <span>rise</span>
+          <input type="range" id="rise" min="0" max="6" step="0.05" value="0" />
+          <output id="riseOut">0.00</output>
+        </label>
+        <label class="ctl">
+          <span>tilt</span>
+          <input type="range" id="tilt" min="-70" max="70" step="1" value="22" />
+          <output id="tiltOut">22&deg;</output>
+        </label>
+        <label class="ctl">
+          <span>thickness</span>
+          <input type="range" id="thick" min="0.4" max="4" step="0.05" value="2.0" />
+          <output id="thickOut">2.00</output>
+        </label>
+        <label class="ctl">
+          <span>lift</span>
+          <input type="range" id="lift" min="0" max="3.5" step="0.05" value="2.2" />
+          <output id="liftOut">2.20</output>
+        </label>
+        <label class="ctl">
+          <span>bounce</span>
+          <input type="range" id="bounce" min="0" max="1" step="0.01" value="0.55" />
+          <output id="bounceOut">0.55</output>
+        </label>
+        <label class="ctl ctl-color">
+          <span>colour</span>
+          <input type="color" id="color" value="#f2465a" />
+          <output id="colorOut">#f2465a</output>
+        </label>
+      </div>
+    </aside>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
