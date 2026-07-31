@@ -3,10 +3,11 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
+import { GTAOPass } from "three/examples/jsm/postprocessing/GTAOPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 
-import { buildEnvironment, buildBackdrop, buildLights, fitKeyLight } from "./environment.js";
+import { buildEnvironment, buildBackdrop, buildLights, fitLights } from "./environment.js";
 import { buildPlateMaterial } from "./material.js";
 import { computeLayout, layoutBounds, defaultView } from "./layout.js";
 
@@ -20,41 +21,39 @@ const params = {
   rise: 0,
   tilt: 22,
   thick: 2.0,
-  lift: 2.2,
+  brush: 3,
   bounce: 0.55,
-  color: "#e8384c",
+  color: "#cf5325",
 };
 
-/* Camera angle from the URL, if the link carried one. */
-const view = { az: null, pol: null };
-
-/* Brush is measured in plates either side of the hovered one. */
-let brush = 3;
 const BRUSH_MIN = 0;
 const BRUSH_MAX = 16;
+
+/* Camera state carried in the URL, if the link had any. */
+const view = { az: null, pol: null, zoom: 1 };
 
 // ---------------------------------------------------------------- renderer --
 
 const canvas = document.getElementById("stage");
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.0;
+renderer.toneMappingExposure = 1.05;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(32, window.innerWidth / window.innerHeight, 0.1, 200);
+const camera = new THREE.PerspectiveCamera(32, window.innerWidth / window.innerHeight, 0.5, 400);
 camera.position.set(1.5, 3.4, 10.5);
 
 const controls = new OrbitControls(camera, canvas);
 controls.enableDamping = true;
 controls.dampingFactor = 0.075;
-controls.enableZoom = false; // the wheel drives the brush instead
 controls.enablePan = false;
 controls.rotateSpeed = 0.55;
+controls.zoomSpeed = 0.8;
 controls.minPolarAngle = 0.25;
 controls.maxPolarAngle = Math.PI - 0.35;
 
@@ -63,13 +62,40 @@ scene.add(backdrop);
 const lights = buildLights(scene);
 buildEnvironment(renderer, scene);
 
-const composer = new EffectComposer(renderer);
+/* Multisampled target: without it the composer resolves the scene at 1x and
+   every plate edge crawls, which is most of what reads as "not rendered". */
+const renderTarget = new THREE.WebGLRenderTarget(
+  Math.floor(window.innerWidth * renderer.getPixelRatio()),
+  Math.floor(window.innerHeight * renderer.getPixelRatio()),
+  { type: THREE.HalfFloatType, samples: 4 }
+);
+const composer = new EffectComposer(renderer, renderTarget);
 composer.addPass(new RenderPass(scene, camera));
+
+/* Ground-truth ambient occlusion. Stacked plates shade each other in the
+   reference and no shadow map resolves contact that tight. */
+const gtao = new GTAOPass(scene, camera, window.innerWidth, window.innerHeight);
+gtao.output = GTAOPass.OUTPUT.Default;
+gtao.blendIntensity = 1.0;
+gtao.updateGtaoMaterial({
+  // radius spans a couple of plates, so the deeper a point sits inside the
+  // stack the darker it goes — that gradient is the depth cue, not the
+  // hairline contact darkening a small radius gives
+  radius: 3.0,
+  distanceExponent: 1.0,
+  thickness: 2.5,
+  scale: 1.35,
+  samples: 16,
+  screenSpaceRadius: false,
+});
+gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 4, rings: 2, samples: 16 });
+composer.addPass(gtao);
+
 const bloom = new UnrealBloomPass(
   new THREE.Vector2(window.innerWidth, window.innerHeight),
-  0.22, // strength
-  0.7, // radius
-  0.92 // threshold
+  0.16, // strength
+  0.8, // radius
+  0.94 // threshold
 );
 composer.addPass(bloom);
 composer.addPass(new OutputPass());
@@ -121,7 +147,7 @@ new GLTFLoader().load("/plate.glb", (gltf) => {
   // barely-there per-plate tonal variation, as in the reference
   const c = new THREE.Color();
   for (let i = 0; i < MAX_PLATES; i++) {
-    const v = 0.94 + Math.random() * 0.12;
+    const v = 0.95 + Math.random() * 0.1;
     c.setRGB(v, v, v);
     plates.setColorAt(i, c);
   }
@@ -130,6 +156,8 @@ new GLTFLoader().load("/plate.glb", (gltf) => {
   scene.add(plates);
   rebuild(true);
 });
+
+let fitted = 1; // camera distance that frames the current layout at zoom 1
 
 function rebuild(frameCamera = false) {
   computeLayout(params, plateRadius * 2, restPos, restQuat);
@@ -142,7 +170,7 @@ function rebuild(frameCamera = false) {
   if (plates) plates.count = params.count;
 
   const { center, radius, axis, side } = layoutBounds(restPos, params.count, plateRadius);
-  fitKeyLight(lights.key, center, radius);
+  fitLights(lights, center, radius);
 
   // keep whatever angle the user has orbited to, but re-fit the distance
   const dir = new THREE.Vector3().subVectors(camera.position, controls.target);
@@ -155,8 +183,17 @@ function rebuild(frameCamera = false) {
   }
   dir.normalize();
 
+  fitted = fitDistance(dir, center);
+  controls.minDistance = fitted * 0.22;
+  controls.maxDistance = fitted * 2.6;
+
   controls.target.copy(center);
-  camera.position.copy(center).addScaledVector(dir, fitDistance(dir, center));
+  camera.position
+    .copy(center)
+    .addScaledVector(
+      dir,
+      THREE.MathUtils.clamp(fitted * view.zoom, controls.minDistance, controls.maxDistance)
+    );
   controls.update();
 }
 
@@ -172,17 +209,15 @@ const fitRel = new THREE.Vector3();
  */
 function fitDistance(dir, center) {
   // the frame is wider than it is tall, so let the sequence run right to the
-  // edges horizontally while keeping headroom for a lifted plate
+  // edges horizontally while keeping headroom for a displaced plate
   const tanV = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * 1.02;
-  const tanH = tanV * camera.aspect * 1.18;
+  const tanH = tanV * camera.aspect * 1.06;
 
   fitRight.crossVectors(UP, dir).normalize();
   if (fitRight.lengthSq() < 1e-6) fitRight.set(1, 0, 0);
   fitUp.crossVectors(dir, fitRight).normalize();
 
-  // half-extent to keep clear around each plate: the disc itself, plus enough
-  // headroom that a lifted plate does not shoot out of frame
-  const r = plateRadius + params.lift * 0.6;
+  const r = plateRadius * 1.8;
   let distance = plateRadius * 4;
 
   for (let i = 0; i < params.count; i++) {
@@ -199,26 +234,97 @@ function fitDistance(dir, center) {
 
 const pointer = new THREE.Vector2();
 let pointerInside = false;
+const raycaster = new THREE.Raycaster();
+const dragRel = new THREE.Vector3();
 
-canvas.addEventListener("pointermove", (e) => {
+/* Drag state: which plate is held, and how far it has been pulled from rest. */
+let dragIndex = -1;
+let dragAmount = 0;
+let dragGrab = 0;
+
+function setPointer(e) {
   pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
   pointer.y = -(e.clientY / window.innerHeight) * 2 + 1;
   pointerInside = true;
+}
+
+/**
+ * Where the cursor sits along world-up, measured on the vertical line through
+ * a plate's rest position: the closest approach between that line and the
+ * cursor ray. Tracking the ray rather than scaling a pixel delta keeps the
+ * plate under the grab point at any camera angle or zoom.
+ */
+function dragOffset(index) {
+  raycaster.setFromCamera(pointer, camera);
+  const origin = raycaster.ray.origin;
+  const dir = raycaster.ray.direction;
+
+  const w0 = dragRel.subVectors(restPos[index], origin);
+  const b = UP.dot(dir);
+  const denom = 1 - b * b;
+  if (denom < 1e-5) return dragAmount + dragGrab; // sighting straight down the axis
+
+  const d = UP.dot(w0);
+  const e = dir.dot(w0);
+  return (b * e - d) / denom;
+}
+
+canvas.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0) return;
+  setPointer(e);
+  const index = pickPlate();
+  if (index < 0) return; // empty space: let OrbitControls take the drag
+
+  dragIndex = index;
+  dragAmount = lift[index];
+  dragGrab = dragOffset(index) - dragAmount;
+  controls.enabled = false;
+  canvas.setPointerCapture(e.pointerId);
+  canvas.style.cursor = "grabbing";
 });
+
+canvas.addEventListener("pointermove", (e) => {
+  setPointer(e);
+  if (dragIndex < 0) return;
+  dragAmount = THREE.MathUtils.clamp(
+    dragOffset(dragIndex) - dragGrab,
+    -plateRadius * 6,
+    plateRadius * 10
+  );
+});
+
+function endDrag(e) {
+  if (dragIndex < 0) return;
+  dragIndex = -1;
+  dragAmount = 0;
+  controls.enabled = true;
+  canvas.style.cursor = "";
+  if (e && e.pointerId !== undefined && canvas.hasPointerCapture(e.pointerId)) {
+    canvas.releasePointerCapture(e.pointerId);
+  }
+}
+
+canvas.addEventListener("pointerup", endDrag);
+canvas.addEventListener("pointercancel", endDrag);
 canvas.addEventListener("pointerleave", () => {
   pointerInside = false;
 });
 
+/* Plain wheel zooms, which OrbitControls handles; with shift held it resizes
+   the brush, the one control with no handle in the scene. */
 canvas.addEventListener(
   "wheel",
   (e) => {
+    if (!e.shiftKey) return;
     e.preventDefault();
+    e.stopPropagation();
     const step = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
-    brush = THREE.MathUtils.clamp(brush - step * 0.012, BRUSH_MIN, BRUSH_MAX);
+    params.brush = THREE.MathUtils.clamp(params.brush - step * 0.012, BRUSH_MIN, BRUSH_MAX);
+    syncSliders();
     updateBrushHud();
     writeHash();
   },
-  { passive: false }
+  { passive: false, capture: true }
 );
 
 const pickCenter = new THREE.Vector3();
@@ -282,8 +388,8 @@ function pickPlate() {
 
 /** Raised cosine bell over sequence index — the brush profile. */
 function brushWeight(distance) {
-  if (brush < 0.5) return distance === 0 ? 1 : 0;
-  const d = distance / brush;
+  if (params.brush < 0.5) return distance === 0 ? 1 : 0;
+  const d = distance / params.brush;
   if (d >= 1) return 0;
   return 0.5 * (1 + Math.cos(Math.PI * d));
 }
@@ -294,9 +400,9 @@ const brushValue = document.getElementById("brushValue");
 const brushFill = document.getElementById("brushFill");
 
 function updateBrushHud() {
-  const affected = Math.min(params.count, 2 * Math.floor(Math.max(brush, 0.5)) + 1);
+  const affected = Math.min(params.count, 2 * Math.floor(Math.max(params.brush, 0.5)) + 1);
   brushValue.textContent = affected;
-  brushFill.style.width = `${(brush / BRUSH_MAX) * 100}%`;
+  brushFill.style.width = `${(params.brush / BRUSH_MAX) * 100}%`;
 }
 
 const panel = document.getElementById("panel");
@@ -306,7 +412,7 @@ document.getElementById("panelToggle").addEventListener("click", () => {
 });
 
 /* Every setting lives in the URL hash, so an arrangement you like is a link. */
-const NUMERIC_KEYS = ["count", "spread", "curve", "rise", "tilt", "thick", "lift", "bounce"];
+const NUMERIC_KEYS = ["count", "spread", "curve", "rise", "tilt", "thick", "brush", "bounce"];
 
 function readHash() {
   const hash = new URLSearchParams(window.location.hash.slice(1));
@@ -316,16 +422,15 @@ function readHash() {
   }
   const color = hash.get("color");
   if (color) params.color = color.startsWith("#") ? color : `#${color}`;
-  const b = hash.get("brush");
-  if (b !== null && Number.isFinite(parseFloat(b))) {
-    brush = THREE.MathUtils.clamp(parseFloat(b), BRUSH_MIN, BRUSH_MAX);
-  }
+
   const az = parseFloat(hash.get("az"));
   const pol = parseFloat(hash.get("pol"));
   if (Number.isFinite(az) && Number.isFinite(pol)) {
     view.az = az;
     view.pol = pol;
   }
+  const zoom = parseFloat(hash.get("zoom"));
+  if (Number.isFinite(zoom)) view.zoom = THREE.MathUtils.clamp(zoom, 0.2, 3);
 }
 
 let hashTimer = 0;
@@ -335,17 +440,19 @@ function writeHash() {
     const hash = new URLSearchParams();
     for (const key of NUMERIC_KEYS) hash.set(key, String(params[key]));
     hash.set("color", params.color.replace("#", ""));
-    hash.set("brush", brush.toFixed(1));
-    const spherical = new THREE.Spherical().setFromVector3(
-      new THREE.Vector3().subVectors(camera.position, controls.target)
-    );
+    const offset = new THREE.Vector3().subVectors(camera.position, controls.target);
+    const spherical = new THREE.Spherical().setFromVector3(offset);
     hash.set("az", spherical.theta.toFixed(3));
     hash.set("pol", spherical.phi.toFixed(3));
+    hash.set("zoom", view.zoom.toFixed(3));
     window.history.replaceState(null, "", `#${hash.toString()}`);
   }, 250);
 }
 
 const sliders = [];
+function syncSliders() {
+  for (const sync of sliders) sync();
+}
 
 function bindSlider(id, key, format, needsRebuild = true) {
   const input = document.getElementById(id);
@@ -373,7 +480,7 @@ bindSlider("curve", "curve", f2);
 bindSlider("rise", "rise", f2);
 bindSlider("tilt", "tilt", (v) => `${v}°`);
 bindSlider("thick", "thick", f2, false);
-bindSlider("lift", "lift", f2, false);
+bindSlider("brush", "brush", (v) => v.toFixed(1), false);
 bindSlider("bounce", "bounce", f2, false);
 
 const colorInput = document.getElementById("color");
@@ -389,6 +496,12 @@ colorInput.addEventListener("input", () => {
 });
 
 updateBrushHud();
+
+controls.addEventListener("change", () => {
+  // track the user's zoom as a multiple of the framing distance, so changing
+  // the arrangement refits without throwing away how far in they had come
+  view.zoom = THREE.MathUtils.clamp(camera.position.distanceTo(controls.target) / fitted, 0.2, 3);
+});
 controls.addEventListener("end", writeHash);
 
 // -------------------------------------------------------------------- loop --
@@ -399,13 +512,14 @@ function animate() {
   const dt = Math.min(clock.getDelta(), 1 / 30);
   const time = clock.elapsedTime;
 
-  hovered = pickPlate();
+  hovered = dragIndex >= 0 ? dragIndex : pickPlate();
+  if (dragIndex < 0) canvas.style.cursor = hovered >= 0 ? "grab" : "";
 
-  // spring each plate towards its brush target
-  const omega = 15;
+  // spring each plate towards the wave the dragged plate is driving
+  const omega = 18;
   const zeta = THREE.MathUtils.lerp(1.0, 0.3, params.bounce);
   for (let i = 0; i < params.count; i++) {
-    target[i] = hovered < 0 ? 0 : brushWeight(Math.abs(i - hovered)) * params.lift;
+    target[i] = dragIndex < 0 ? 0 : brushWeight(Math.abs(i - dragIndex)) * dragAmount;
     const accel = omega * omega * (target[i] - lift[i]) - 2 * zeta * omega * liftVel[i];
     liftVel[i] += accel * dt;
     lift[i] += liftVel[i] * dt;
@@ -418,10 +532,10 @@ function animate() {
 
       dummy.position.copy(restPos[i]).addScaledVector(UP, h + float);
       livePos[i].copy(dummy.position);
-      // lifted plates lean and swell a hair, so a lift reads as a gesture
-      tmpQuat.setFromAxisAngle(tiltAxis, h * 0.06 + float * 0.12);
+      // displaced plates lean and swell a hair, so a pull reads as a gesture
+      tmpQuat.setFromAxisAngle(tiltAxis, h * 0.05 + float * 0.12);
       dummy.quaternion.copy(restQuat[i]).multiply(tmpQuat);
-      const s = 1 + h * 0.015;
+      const s = 1 + h * 0.012;
       dummy.scale.set(s, s * params.thick, s);
       dummy.updateMatrix();
       plates.setMatrixAt(i, dummy.matrix);

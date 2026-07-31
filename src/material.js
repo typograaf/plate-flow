@@ -1,11 +1,11 @@
 import * as THREE from "three";
 
 /**
- * Speckle map. The reference plates read as a cast resin with fine glitter
- * suspended in it, so this drives roughness (a speck is a shinier pinpoint)
- * and repeats under the clearcoat.
+ * Surface detail map. The reference plates are cast, not polished — fine
+ * scratches and a faint mottle over an otherwise even satin. Used as a
+ * roughness map, so a darker pixel is a slightly shinier patch.
  */
-function makeSpeckleTexture() {
+function makeSurfaceTexture() {
   const size = 1024;
   const c = document.createElement("canvas");
   c.width = size;
@@ -15,57 +15,60 @@ function makeSpeckleTexture() {
   g.fillStyle = "#ffffff";
   g.fillRect(0, 0, size, size);
 
-  // broad tonal drift so the surface is not uniformly polished
-  for (let i = 0; i < 70; i++) {
+  // broad mottle so the sheen drifts across the face
+  for (let i = 0; i < 80; i++) {
     const x = Math.random() * size;
     const y = Math.random() * size;
-    const r = 60 + Math.random() * 180;
+    const r = 70 + Math.random() * 200;
     const rg = g.createRadialGradient(x, y, 0, x, y, r);
-    const v = 215 + Math.random() * 30;
-    rg.addColorStop(0, `rgba(${v},${v},${v},0.45)`);
+    const v = 214 + Math.random() * 34;
+    rg.addColorStop(0, `rgba(${v},${v},${v},0.4)`);
     rg.addColorStop(1, "rgba(255,255,255,0)");
     g.fillStyle = rg;
     g.fillRect(x - r, y - r, r * 2, r * 2);
   }
 
-  // the glitter itself — light enough to read as sparkle, not dirt
-  for (let i = 0; i < 3400; i++) {
+  // fine scratches, mostly following one direction as tooling marks do
+  g.lineCap = "round";
+  for (let i = 0; i < 900; i++) {
     const x = Math.random() * size;
     const y = Math.random() * size;
-    const r = 0.5 + Math.random() * 1.6;
-    const v = Math.floor(120 + Math.random() * 90);
-    g.fillStyle = `rgba(${v},${v},${v},${0.35 + Math.random() * 0.45})`;
+    const angle = (Math.random() - 0.5) * 0.7 + (Math.random() < 0.15 ? Math.PI / 2 : 0);
+    const len = 12 + Math.random() * 90;
+    const v = Math.floor(170 + Math.random() * 60);
+    g.strokeStyle = `rgba(${v},${v},${v},${0.16 + Math.random() * 0.3})`;
+    g.lineWidth = 0.5 + Math.random() * 1.1;
     g.beginPath();
-    g.arc(x, y, r, 0, Math.PI * 2);
-    g.fill();
+    g.moveTo(x, y);
+    g.lineTo(x + Math.cos(angle) * len, y + Math.sin(angle) * len);
+    g.stroke();
   }
 
   const tex = new THREE.CanvasTexture(c);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(2, 2);
-  tex.anisotropy = 4;
+  tex.repeat.set(1.6, 1.6);
+  tex.anisotropy = 8;
   return tex;
 }
 
-export function buildPlateMaterial(color = "#e8384c") {
-  const speckle = makeSpeckleTexture();
+export function buildPlateMaterial(color = "#cf5325") {
+  const surface = makeSurfaceTexture();
 
   return new THREE.MeshPhysicalMaterial({
     color: new THREE.Color(color),
-    roughness: 0.34,
-    roughnessMap: speckle,
-    metalness: 0.0,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.07,
-    clearcoatRoughnessMap: speckle,
-    // just enough transmission for thin rims to glow from within
-    transmission: 0.16,
-    thickness: 0.9,
-    ior: 1.5,
-    attenuationColor: new THREE.Color("#ff4f63"),
-    attenuationDistance: 0.7,
-    envMapIntensity: 1.2,
+    roughness: 0.48,
+    roughnessMap: surface,
+    metalness: 0,
+    // a thin satin coat rather than a glassy one: the reference reads as
+    // finished clay, so highlights are broad and soft, never mirror-like
+    clearcoat: 0.35,
+    clearcoatRoughness: 0.32,
+    // warm sheen at grazing angles, which is what lifts the plate edges
+    sheen: 0.4,
+    sheenRoughness: 0.5,
+    sheenColor: new THREE.Color("#ffb489"),
+    envMapIntensity: 1.0,
     side: THREE.FrontSide,
   });
 }

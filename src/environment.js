@@ -1,14 +1,15 @@
 import * as THREE from "three";
+import { RectAreaLightUniformsLib } from "three/examples/jsm/lights/RectAreaLightUniformsLib.js";
 
-/* Palette lifted from the reference frame: pale blue-grey studio backdrop,
-   a broad soft key from the upper left, cool fill from the right. */
-const BG_TOP = "#eef3f4";
-const BG_BOTTOM = "#cfdadd";
+/* Neutral light-grey studio backdrop, brightest behind the key. */
+const BG_TOP = "#e7e7e7";
+const BG_BOTTOM = "#c4c6c7";
 
 /**
  * Equirectangular studio environment, painted procedurally so the tool ships
- * with no HDRI dependency. Two soft sources: a large warm key upper-left and a
- * cooler, wider fill on the right, over a vertical gradient.
+ * with no HDRI dependency. Mostly dark with a single dominant softbox: that
+ * contrast is what keeps the colour saturated instead of washing it out, and
+ * it gives the plates one clear bright side and one dark side.
  */
 function makeEnvTexture() {
   const w = 1024;
@@ -18,31 +19,33 @@ function makeEnvTexture() {
   c.height = h;
   const g = c.getContext("2d");
 
-  // A studio env is mostly dark with a few bright sources — that contrast is
-  // what keeps the reds saturated instead of washing them towards white.
   const grad = g.createLinearGradient(0, 0, 0, h);
-  grad.addColorStop(0, "#5b666b");
-  grad.addColorStop(0.45, "#2a3134");
-  grad.addColorStop(1, "#141a1c");
+  grad.addColorStop(0, "#4c5054");
+  grad.addColorStop(0.42, "#22262a");
+  grad.addColorStop(1, "#0d0f11");
   g.fillStyle = grad;
   g.fillRect(0, 0, w, h);
 
-  const blob = (x, y, r, color, alpha) => {
-    const rg = g.createRadialGradient(x, y, 0, x, y, r);
-    rg.addColorStop(0, color);
-    rg.addColorStop(1, "rgba(255,255,255,0)");
+  const blob = (x, y, rx, ry, color, alpha) => {
+    g.save();
     g.globalAlpha = alpha;
+    g.translate(x, y);
+    g.scale(1, ry / rx);
+    const rg = g.createRadialGradient(0, 0, 0, 0, 0, rx);
+    rg.addColorStop(0, color);
+    rg.addColorStop(0.55, color);
+    rg.addColorStop(1, "rgba(255,255,255,0)");
     g.fillStyle = rg;
-    g.fillRect(x - r, y - r, r * 2, r * 2);
-    g.globalAlpha = 1;
+    g.fillRect(-rx, -rx, rx * 2, rx * 2);
+    g.restore();
   };
 
-  // key softbox, upper left of the panorama
-  blob(w * 0.24, h * 0.18, w * 0.22, "rgba(255,253,248,1)", 1);
-  // cooler secondary on the right, half the punch
-  blob(w * 0.74, h * 0.3, w * 0.18, "rgba(214,232,242,1)", 0.6);
-  // low bounce so undersides do not go dead
-  blob(w * 0.5, h * 0.95, w * 0.34, "rgba(150,164,171,1)", 0.4);
+  // the key softbox — big, tall, upper left
+  blob(w * 0.26, h * 0.24, w * 0.17, h * 0.5, "rgba(255,252,246,1)", 1);
+  // weak cool fill opposite it, just enough to shape the dark side
+  blob(w * 0.78, h * 0.36, w * 0.13, h * 0.28, "rgba(178,196,208,1)", 0.42);
+  // floor bounce
+  blob(w * 0.5, h * 0.97, w * 0.3, h * 0.16, "rgba(126,124,120,1)", 0.5);
 
   const tex = new THREE.CanvasTexture(c);
   tex.mapping = THREE.EquirectangularReflectionMapping;
@@ -85,19 +88,19 @@ export function buildBackdrop() {
       varying vec2 vUv;
 
       void main() {
-        // diagonal ramp: brightest towards the upper left, matching the key light
-        float ramp = smoothstep(0.0, 1.0, vUv.y * 0.82 + (1.0 - vUv.x) * 0.18);
+        // diagonal ramp: brightest towards the upper left, where the key sits
+        float ramp = smoothstep(0.0, 1.0, vUv.y * 0.72 + (1.0 - vUv.x) * 0.28);
         vec3 col = mix(cBottom, cTop, ramp);
 
-        // soft glow where the key sits
-        vec2 q = (vUv - vec2(0.2, 0.88));
+        // soft pool of light behind the subject
+        vec2 q = (vUv - vec2(0.26, 0.82));
         q.x *= aspect;
-        col += vec3(0.05, 0.055, 0.06) * exp(-dot(q, q) * 2.6);
+        col += vec3(0.055, 0.055, 0.052) * exp(-dot(q, q) * 2.2);
 
         // gentle vignette to sink the corners
         vec2 v = vUv - 0.5;
         v.x *= aspect;
-        col *= 1.0 - 0.16 * smoothstep(0.32, 0.95, length(v));
+        col *= 1.0 - 0.2 * smoothstep(0.3, 0.95, length(v));
 
         gl_FragColor = vec4(col, 1.0);
       }
@@ -110,43 +113,70 @@ export function buildBackdrop() {
   return mesh;
 }
 
-const KEY_DIR = new THREE.Vector3(-0.55, 0.78, 0.3).normalize();
+const KEY_DIR = new THREE.Vector3(-0.62, 0.66, 0.42).normalize();
+const FILL_DIR = new THREE.Vector3(0.7, 0.15, -0.6).normalize();
+const BOUNCE_DIR = new THREE.Vector3(0.25, -0.75, 0.6).normalize();
 
 export function buildLights(scene) {
-  const key = new THREE.DirectionalLight(0xfff4e8, 3.4);
+  RectAreaLightUniformsLib.init();
+
+  // The key has to be the dominant source, because it is the only one that
+  // casts shadows — an area light doing most of the lighting looks flat and
+  // shadowless no matter how good the shadow map is.
+  const key = new THREE.DirectionalLight(0xfff3e4, 3.4);
   key.castShadow = true;
-  key.shadow.mapSize.set(2048, 2048);
-  key.shadow.radius = 4;
-  key.shadow.bias = -0.0004;
-  key.shadow.normalBias = 0.03;
+  key.shadow.mapSize.set(4096, 4096);
+  key.shadow.radius = 11;
+  key.shadow.blurSamples = 24;
+  key.shadow.bias = -0.0003;
+  key.shadow.normalBias = 0.025;
   scene.add(key);
   scene.add(key.target);
 
-  const rim = new THREE.DirectionalLight(0xcfe6f5, 0.55);
-  rim.position.set(7, 2.0, -7);
-  scene.add(rim);
+  // The softbox sits in the same place and only shapes the speculars: a broad
+  // source is what gives the long gradual sheen across a face.
+  const softbox = new THREE.RectAreaLight(0xfff2e2, 1.5, 10, 10);
+  scene.add(softbox);
 
-  const ambient = new THREE.HemisphereLight(0xdfeaee, 0x6d7a80, 0.22);
+  const fill = new THREE.DirectionalLight(0xb9cddb, 0.22);
+  scene.add(fill);
+
+  // Stand-in for the light the plates bounce into each other — the warm glow
+  // in the reference's shadows is inter-reflection, which rasterising misses.
+  const bounce = new THREE.DirectionalLight(0xff9a5c, 0.35);
+  scene.add(bounce);
+
+  const ambient = new THREE.HemisphereLight(0xe4e8ea, 0x6b6560, 0.1);
   scene.add(ambient);
 
-  return { key, rim, ambient };
+  return { softbox, key, fill, bounce, ambient };
 }
 
 /**
- * The sequence can be 30+ units long, so the shadow frustum has to be refitted
- * whenever the layout changes or the far half of the row loses its shadows.
+ * The sequence can be tens of units long, so the lights and the shadow frustum
+ * have to be refitted whenever the layout changes, or the far half of the row
+ * falls outside the shadow map.
  */
-export function fitKeyLight(key, center, radius) {
+export function fitLights(lights, center, radius) {
   const distance = radius * 2.2 + 6;
-  key.position.copy(center).addScaledVector(KEY_DIR, distance);
-  key.target.position.copy(center);
-  key.target.updateMatrixWorld();
 
-  const cam = key.shadow.camera;
-  cam.left = -radius * 1.15;
-  cam.right = radius * 1.15;
-  cam.top = radius * 1.15;
-  cam.bottom = -radius * 1.15;
+  lights.softbox.width = radius * 1.5;
+  lights.softbox.height = radius * 1.5;
+  lights.softbox.position.copy(center).addScaledVector(KEY_DIR, distance * 0.7);
+  lights.softbox.lookAt(center);
+
+  lights.key.position.copy(center).addScaledVector(KEY_DIR, distance);
+  lights.key.target.position.copy(center);
+  lights.key.target.updateMatrixWorld();
+
+  lights.fill.position.copy(center).addScaledVector(FILL_DIR, distance);
+  lights.bounce.position.copy(center).addScaledVector(BOUNCE_DIR, distance);
+
+  const cam = lights.key.shadow.camera;
+  cam.left = -radius * 1.1;
+  cam.right = radius * 1.1;
+  cam.top = radius * 1.1;
+  cam.bottom = -radius * 1.1;
   cam.near = 0.5;
   cam.far = distance + radius * 2;
   cam.updateProjectionMatrix();
