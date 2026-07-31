@@ -154,16 +154,14 @@ thresholds are ever retuned:
   outright, marginal ones only where they touch a clear one. An isolated dot is
   only ever a marginal pixel on its own, so it goes; a marginal run along a real
   edge is kept and joined up.
-- **Bridge the gaps along the line, and only along the line.** At tight spacing
-  the objects genuinely interpenetrate, and the intersection curve is a real
-  edge that is thinner than a pixel in places, so the mask comes out dotted. A
-  plain morphological closing joins those dots, but it cannot tell a gap along
-  one line from the space between two lines, so it also welds close neighbours
-  into a solid wedge. The direction of the line is recoverable instead: the
-  strength field has a ridge along it, so the ridge runs perpendicular to the
-  field's gradient. A gap is filled only where there is mask on *both* sides
-  along that direction — true within a broken line, false between two parallel
-  ones, because looking along the gap between two lines never reaches either.
+- **Close the gaps morphologically.** At tight spacing the objects genuinely
+  interpenetrate, and the intersection curve is a real edge that happens to be
+  razor thin — the detector finds it in pieces because it is thinner than a
+  pixel in places. No amount of thresholding joins those pieces up. The mask is
+  dilated by the stroke half-width plus a margin and then eroded by the margin,
+  which bridges gaps shorter than twice it and leaves the stroke the width that
+  was asked for. Both halves reuse the same separable distance transform, once
+  against the mask and once against its complement.
 - **Decide the threshold on a finer grid.** Turning a strength into a mask is a
   hard decision, so at one sample per pixel it alternates on and off along any
   edge sitting near the threshold, and the strokes come out broken and
