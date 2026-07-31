@@ -51,6 +51,30 @@ the damping ratio, from a dead-stop settle to a loose overshoot.
 | `backdrop` | background colour; the interface flips to light-on-dark when it gets dark |
 | `trace` | path-trace once nothing has moved for a moment |
 
+## Export
+
+`render` in the panel saves a PNG. It is not a screenshot: an export is the one
+moment nothing has to stay interactive, so it spends what the live view cannot.
+The buffer is rendered at a multiple of the window, the full sample budget is
+spent, and the image is scaled down on the way out.
+
+That downscale is the point. Averaging several independent per-pixel estimates
+into every output pixel is a noise reduction in its own right, and a cheap one.
+Measured at a fixed 60 samples with the denoiser off, rendering large and
+scaling back to window size:
+
+| render size | noise |
+|---|---|
+| 1x | 7.52 |
+| 2x | 4.67 |
+| 3x | 3.91 |
+
+Against the metric's structural floor of about 2.6, that is close to the
+theoretical 2x and 3x reduction — so a 2x export is worth roughly four times
+the samples, and 3x about nine times. `size` and `samples` set the trade;
+`render` becomes `cancel` while it works, and interaction is frozen so nothing
+moves under it. The scale is clamped to the driver's texture limit.
+
 ## Settings
 
 Everything above, plus the camera angle and zoom, round-trips through one

@@ -154,6 +154,21 @@
           <output for="trace">when idle</output>
         </label>
 
+        <p class="group">export</p>
+        <label class="ctl">
+          <span>size</span>
+          <input type="range" id="size" min="1" max="4" step="1" value="2" />
+          <output id="sizeOut">2x</output>
+        </label>
+        <label class="ctl">
+          <span>samples</span>
+          <input type="range" id="shots" min="100" max="6000" step="100" value="1500" />
+          <output id="shotsOut">1500</output>
+        </label>
+        <div class="settings">
+          <button type="button" id="exportImage">render</button>
+        </div>
+
         <p class="group">settings</p>
         <div class="settings">
           <input

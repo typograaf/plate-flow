@@ -44,6 +44,8 @@ const params = {
   denoise: 0.7,
   roughness: 0.3,
   detail: 0.35,
+  size: 2,
+  shots: 1500,
   trace: 1,
   color: "#f2f0ec",
   bg: "#d9dbdc",
@@ -58,7 +60,7 @@ const view = { az: null, pol: null, zoom: 1 };
 // ---------------------------------------------------------------- renderer --
 
 const canvas = document.getElementById("stage");
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: false });
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, preserveDrawingBuffer: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
@@ -373,6 +375,7 @@ let dragGrab = 0;
 
 /** Anything that invalidates the converged image comes through here. */
 function markChanged(geometry = true) {
+  if (exporting) return;
   if (geometry) {
     geoDirty = true;
     buildToken++;
@@ -413,7 +416,7 @@ function dragOffset(index) {
 }
 
 canvas.addEventListener("pointerdown", (e) => {
-  if (e.button !== 0) return;
+  if (e.button !== 0 || exporting) return;
   setPointer(e);
   const index = pickPlate();
   markChanged();
@@ -587,6 +590,8 @@ const NUMERIC_KEYS = [
   "denoise",
   "roughness",
   "detail",
+  "size",
+  "shots",
   "trace",
 ];
 const STORE_KEY = "plate-flow:settings";
@@ -745,6 +750,8 @@ bindSlider("roughness", "roughness", f2, () => {
   material.roughness = params.roughness;
   markChanged(false);
 });
+bindSlider("size", "size", (v) => `${Math.round(v)}x`, () => {});
+bindSlider("shots", "shots", (v) => String(Math.round(v)), () => {});
 bindSlider("detail", "detail", f2, () => {
   material.userData.setDetail(params.detail);
   markChanged(false);
@@ -817,6 +824,86 @@ controls.addEventListener("change", () => {
 });
 controls.addEventListener("start", () => markChanged(false));
 controls.addEventListener("end", writeHash);
+
+// ------------------------------------------------------------------ export --
+
+/*
+ * Saving a frame is not just a screenshot: it is the one moment nothing has to
+ * stay interactive, so it can afford what the live view cannot. The buffer is
+ * rendered at a multiple of the window and the sample budget is spent in full,
+ * then the browser scales the result down on save — and downsampling is itself
+ * a strong noise reducer, since it averages several independent estimates into
+ * every output pixel.
+ */
+let exporting = false;
+let exportCancel = false;
+let exportSamples = 0;
+let exportRestore = null;
+let exportLabel = "";
+
+const exportButton = document.getElementById("exportImage");
+
+function beginExport() {
+  // Clamp before allocating: the tracer holds several float targets at this
+  // size, and asking for more than the driver's texture limit fails quietly
+  // rather than loudly.
+  const limit = renderer.capabilities.maxTextureSize;
+  let scale = Math.max(1, Math.round(params.size));
+  while (
+    scale > 1 &&
+    (window.innerWidth * scale > limit ||
+      window.innerHeight * scale > limit ||
+      window.innerWidth * window.innerHeight * scale * scale > 33e6)
+  ) {
+    scale -= 1;
+  }
+  const w = Math.round(window.innerWidth * scale);
+  const h = Math.round(window.innerHeight * scale);
+
+  exportRestore = { pixelRatio: renderer.getPixelRatio(), renderScale: pathTracer.renderScale };
+  exporting = true;
+  exportCancel = false;
+  exportSamples = Math.max(1, Math.round(params.shots));
+
+  controls.enabled = false;
+  renderer.setPixelRatio(1);
+  renderer.setSize(w, h, false);
+  composer.setSize(w, h);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  pathTracer.renderScale = 1;
+  pathTracer.updateCamera();
+
+  exportButton.textContent = "cancel";
+  exportLabel = `${w}x${h}`;
+  mode = params.trace >= 0.5 && tracerReady ? "tracing" : "live";
+}
+
+function finishExport(save) {
+  if (save) {
+    const link = document.createElement("a");
+    link.download = `plate-flow-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.png`;
+    link.href = canvas.toDataURL("image/png");
+    link.click();
+  }
+
+  exporting = false;
+  exportCancel = false;
+  renderer.setPixelRatio(exportRestore.pixelRatio);
+  pathTracer.renderScale = exportRestore.renderScale;
+  exportRestore = null;
+  controls.enabled = true;
+  exportButton.textContent = "render";
+  onResize();
+}
+
+exportButton.addEventListener("click", () => {
+  if (exporting) {
+    exportCancel = true;
+    return;
+  }
+  beginExport();
+});
 
 // -------------------------------------------------------------------- loop --
 
@@ -929,7 +1016,18 @@ function animate() {
     idleSince = now;
   }
 
-  if (mode === "tracing" && tracerReady) {
+  if (exporting) {
+    if (mode === "tracing" && tracerReady) {
+      pathTracer.renderSample();
+      const done = Math.round(pathTracer.samples);
+      setStatus(`rendering ${exportLabel} · ${done}/${exportSamples} samples`);
+      if (exportCancel) finishExport(false);
+      else if (done >= exportSamples) finishExport(true);
+    } else {
+      composer.render();
+      finishExport(!exportCancel);
+    }
+  } else if (mode === "tracing" && tracerReady) {
     pathTracer.renderSample();
     setStatus(`path traced · ${Math.round(pathTracer.samples)} samples`);
   } else {
@@ -950,6 +1048,7 @@ animate();
 // ------------------------------------------------------------------ resize --
 
 function onResize() {
+  if (exporting) return; // the buffer is deliberately not the window size
   const w = window.innerWidth;
   const h = window.innerHeight;
   camera.aspect = w / h;

@@ -202,6 +202,10 @@ body {
   border-color: var(--ink);
 }
 
+.settings button:only-child {
+  flex: 1;
+}
+
 .settings button {
   font-family: inherit;
   font-size: 10px;
