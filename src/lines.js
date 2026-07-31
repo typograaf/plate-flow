@@ -18,20 +18,23 @@ import { FullScreenQuad } from "three/examples/jsm/postprocessing/Pass.js";
  * out view-dependent and correct, which is the whole point: the outline of a
  * curved sheet is not an edge that exists in its mesh.
  *
+ * The chain is: strength, decision, bridge, stroke.
+ *
  * The detector answers with a strength, not a stroke, and drawing that directly
  * gives lines that fade in and out and taper away wherever the signal weakens.
- * So it is thresholded to a hard one-pixel mask, and the mask is then grown by
- * a fixed radius. Growing a mask by a disc is what makes every stroke the same
- * width regardless of how strong its edge was, and it rounds the ends and the
- * corners for nothing, because the end of a dilated line is a half-disc.
+ * So it is thresholded to a hard one-pixel mask, and the mask is grown to the
+ * stroke width afterwards. Growing a mask by a disc is what makes every stroke
+ * the same width regardless of how strong its edge was, and it rounds the ends
+ * and corners for nothing, because the end of a dilated line is a half-disc.
  *
  * The growth is a Euclidean distance transform, which is separable: the least
  * dx² + dy² over a square window is the least dy² added to the least dx² of
- * each row. So it costs two cheap one-dimensional passes rather than a
- * quadratic one, and is exact rather than an approximation to a disc.
+ * each row. Two cheap one-dimensional passes rather than a quadratic one, and
+ * exact rather than an approximation to a disc.
  */
 
 const MAX_RADIUS = 12; // in pixels; the shader loops are bounded at compile time
+const MAX_BRIDGE = 10;
 const NO_EDGE = 4096; // stands in for infinity, and survives a half-float target
 
 export class LinePass {
@@ -59,11 +62,10 @@ export class LinePass {
       });
     this.strengthTarget = buffer(THREE.NearestFilter);
     this.maskTarget = buffer(THREE.NearestFilter);
-    // the last pass reads this at a lower resolution than it was written, and a
-    // distance field is the one thing that survives that gracefully
-    this.distTarget = buffer(THREE.NearestFilter);
-    this.dilateTarget = buffer(THREE.NearestFilter);
-    this.finalTarget = buffer(THREE.LinearFilter);
+    this.bridgedTarget = buffer(THREE.NearestFilter);
+    // the stroke pass reads this at a lower resolution than it was written, and
+    // a distance field is the one thing that survives that gracefully
+    this.distTarget = buffer(THREE.LinearFilter);
     this.scale = 1;
 
     const screenVertex = /* glsl */ `
@@ -74,7 +76,7 @@ export class LinePass {
       }
     `;
 
-    /* 1. find the edges, and answer yes or no rather than how much */
+    /* 1. find the edges, and answer how strongly rather than yes or no */
     this.edgeMaterial = new THREE.ShaderMaterial({
       depthTest: false,
       depthWrite: false,
@@ -122,11 +124,10 @@ export class LinePass {
           /*
            * The second difference, not the first. A flat surface seen at a
            * grazing angle has a large depth gradient and no edge anywhere on
-           * it, so testing the gradient marks it as edge along its whole
-           * length — which is where most of the speckle came from. The second
-           * difference cancels any constant slope, at any angle, and answers
-           * only to the break in the surface. Curvature leaves a small
-           * residue, which the knee below absorbs.
+           * it, so testing the gradient marks it along its whole length. The
+           * second difference cancels any constant slope, at any angle, and
+           * answers only to the break in the surface. Curvature leaves a small
+           * residue, which the threshold absorbs.
            */
           float depthDiff = abs(d1 + d2 - 2.0 * dc) + abs(d3 + d4 - 2.0 * dc);
           float relative = depthDiff / max(dc, 0.0005);
@@ -156,15 +157,12 @@ export class LinePass {
      * 2. the decision.
      *
      * A hard threshold on a signal that varies pixel to pixel dithers along
-     * every edge that sits near it — which is what was left of the speckle:
-     * runs of dots where the detector kept changing its mind. Two things fix
-     * that. The strength is averaged over its neighbours first, so the decision
-     * is made on a coherent value rather than a noisy one. And it is taken with
-     * hysteresis, the way an edge detector normally would: clearly-an-edge
-     * pixels are kept outright, marginal ones only where they touch a clear
-     * one. Marginal pixels sitting on their own — which is all an isolated dot
-     * ever is — are dropped, while marginal runs along a real edge are kept and
-     * joined up.
+     * every edge that sits near it: runs of dots where the detector keeps
+     * changing its mind. The strength is averaged over its neighbours first, so
+     * the decision is made on a coherent value, and it is taken with hysteresis
+     * the way an edge detector normally would — clearly-an-edge pixels kept
+     * outright, marginal ones only where they touch a clear one. A marginal
+     * pixel on its own, which is all an isolated dot ever is, goes.
      */
     this.maskMaterial = new THREE.ShaderMaterial({
       depthTest: false,
@@ -201,23 +199,100 @@ export class LinePass {
       `,
     });
 
-    /* 3. least squared distance to a marked pixel, along the row */
-    this.rowMaterial = new THREE.ShaderMaterial({
+    /*
+     * 3. bridge the gaps, along the line and only along the line.
+     *
+     * Where two surfaces meet at a shallow angle the edge between them can be
+     * thinner than a pixel, and the mask comes out as a dotted run. Growing the
+     * mask and shrinking it back closes those gaps, but it cannot tell a gap
+     * along one line from the space between two lines, so it also welds close
+     * neighbours into a blob.
+     *
+     * The direction of the line is recoverable: the strength field has a ridge
+     * along it, so the ridge runs perpendicular to the field's gradient. A gap
+     * is filled only when there is mask on *both* sides along that direction,
+     * which is true within a broken line and false between two parallel ones —
+     * looking along the gap between two lines never reaches either of them.
+     */
+    this.bridgeMaterial = new THREE.ShaderMaterial({
       depthTest: false,
       depthWrite: false,
       toneMapped: false,
       uniforms: {
         tMask: { value: this.maskTarget.texture },
+        tStrength: { value: this.strengthTarget.texture },
+        texel: { value: new THREE.Vector2() },
+        bridge: { value: 3 },
+      },
+      vertexShader: screenVertex,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D tMask;
+        uniform sampler2D tStrength;
+        uniform vec2 texel;
+        uniform float bridge;
+
+        varying vec2 vUv;
+
+        float strengthAt(vec2 offset) {
+          return texture2D(tStrength, vUv + offset * texel).r;
+        }
+
+        bool reaches(vec2 dir) {
+          for (int i = 1; i <= ${MAX_BRIDGE}; i++) {
+            float fi = float(i);
+            if (fi > bridge) break;
+            if (texture2D(tMask, vUv + dir * fi * texel).r > 0.5) return true;
+          }
+          return false;
+        }
+
+        void main() {
+          if (texture2D(tMask, vUv).r > 0.5) {
+            gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0);
+            return;
+          }
+
+          // Sobel on the strength field: its gradient points across the line
+          float s00 = strengthAt(vec2(-1.0, -1.0));
+          float s10 = strengthAt(vec2(0.0, -1.0));
+          float s20 = strengthAt(vec2(1.0, -1.0));
+          float s01 = strengthAt(vec2(-1.0, 0.0));
+          float s21 = strengthAt(vec2(1.0, 0.0));
+          float s02 = strengthAt(vec2(-1.0, 1.0));
+          float s12 = strengthAt(vec2(0.0, 1.0));
+          float s22 = strengthAt(vec2(1.0, 1.0));
+
+          float gx = (s20 + 2.0 * s21 + s22) - (s00 + 2.0 * s01 + s02);
+          float gy = (s02 + 2.0 * s12 + s22) - (s00 + 2.0 * s10 + s20);
+
+          vec2 gradient = vec2(gx, gy);
+          if (length(gradient) < 1e-4) {
+            gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+            return;
+          }
+
+          vec2 along = normalize(vec2(-gradient.y, gradient.x));
+          bool joined = reaches(along) && reaches(-along);
+          gl_FragColor = vec4(joined ? 1.0 : 0.0, 0.0, 0.0, 1.0);
+        }
+      `,
+    });
+
+    /* 4. least squared distance to a marked pixel, along the row */
+    this.rowMaterial = new THREE.ShaderMaterial({
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+      uniforms: {
+        tMask: { value: this.bridgedTarget.texture },
         texel: { value: new THREE.Vector2() },
         radius: { value: 1 },
-        invert: { value: 0 },
       },
       vertexShader: screenVertex,
       fragmentShader: /* glsl */ `
         uniform sampler2D tMask;
         uniform vec2 texel;
         uniform float radius;
-        uniform float invert;
         varying vec2 vUv;
 
         void main() {
@@ -225,20 +300,18 @@ export class LinePass {
           for (int i = -${MAX_RADIUS}; i <= ${MAX_RADIUS}; i++) {
             float fi = float(i);
             if (abs(fi) > radius) continue;
-            float m = texture2D(tMask, vUv + vec2(fi * texel.x, 0.0)).r;
-            bool set = invert > 0.5 ? m < 0.5 : m > 0.5;
-            if (set) best = min(best, fi * fi);
+            if (texture2D(tMask, vUv + vec2(fi * texel.x, 0.0)).r > 0.5) {
+              best = min(best, fi * fi);
+            }
           }
           gl_FragColor = vec4(best, 0.0, 0.0, 1.0);
         }
       `,
     });
 
-    /*
-     * The column half of a distance transform, thresholded back to a mask.
-     * Used to dilate: every pixel within `limit` of a marked one is marked.
-     */
-    this.columnMaskMaterial = new THREE.ShaderMaterial({
+    /* 5. add the column, turn distance into a stroke, and composite */
+    this.strokeMaterial = new THREE.ShaderMaterial({
+      transparent: true,
       depthTest: false,
       depthWrite: false,
       toneMapped: false,
@@ -246,40 +319,7 @@ export class LinePass {
         tRows: { value: this.distTarget.texture },
         texel: { value: new THREE.Vector2() },
         radius: { value: 1 },
-        limit: { value: 1 },
-      },
-      vertexShader: screenVertex,
-      fragmentShader: /* glsl */ `
-        uniform sampler2D tRows;
-        uniform vec2 texel;
-        uniform float radius;
-        uniform float limit;
-        varying vec2 vUv;
-
-        void main() {
-          float best = ${NO_EDGE}.0;
-          for (int i = -${MAX_RADIUS}; i <= ${MAX_RADIUS}; i++) {
-            float fi = float(i);
-            if (abs(fi) > radius) continue;
-            float row = texture2D(tRows, vUv + vec2(0.0, fi * texel.y)).r;
-            best = min(best, row + fi * fi);
-          }
-          gl_FragColor = vec4(sqrt(best) <= limit ? 1.0 : 0.0, 0.0, 0.0, 1.0);
-        }
-      `,
-    });
-
-    /* 4. add the column, turn distance into a stroke, and composite */
-    this.strokeMaterial = new THREE.ShaderMaterial({
-      transparent: true,
-      depthTest: false,
-      depthWrite: false,
-      toneMapped: false,
-      uniforms: {
-        tRows: { value: this.finalTarget.texture },
-        texel: { value: new THREE.Vector2() },
-        radius: { value: 1 },
-        erode: { value: 0.5 },
+        halfWidth: { value: 0.5 },
         scale: { value: 1 },
         lineColor: { value: new THREE.Color(0x11161a) },
         bgColor: { value: new THREE.Color(0xffffff) },
@@ -291,7 +331,7 @@ export class LinePass {
         uniform sampler2D tRows;
         uniform vec2 texel;
         uniform float radius;
-        uniform float erode;
+        uniform float halfWidth;
         uniform float scale;
         uniform vec3 lineColor;
         uniform vec3 bgColor;
@@ -309,16 +349,12 @@ export class LinePass {
             best = min(best, row + fi * fi);
           }
 
-          /*
-           * This measures how far inside the dilated set each pixel sits, so
-           * thresholding it erodes that set back down. Dilating by the stroke
-           * half-width plus a margin and then eroding the margin away is a
-           * closing: it bridges the gaps in a broken run without widening the
-           * stroke, which is what the run of dots along an edge needs, while
-           * pixel-wide detail survives because it was never eroded past.
-           */
-          float inside = sqrt(best);
-          float coverage = smoothstep(erode - 0.5, erode + 0.5, inside);
+          // one pixel of falloff at the edge of the stroke and no taper along
+          // it: every point within halfWidth of a marked pixel is solid ink.
+          // the field was built at a multiple of this resolution, so its
+          // distances are in those finer pixels
+          float distance = sqrt(best) / scale;
+          float coverage = 1.0 - smoothstep(halfWidth - 0.5, halfWidth + 0.5, distance);
 
           if (drawBackground > 0.5 && transparentBackground < 0.5) {
             gl_FragColor = vec4(mix(bgColor, lineColor, coverage), 1.0);
@@ -335,9 +371,9 @@ export class LinePass {
   /**
    * `scale` supersamples the line pass. The threshold that turns a strength
    * into a mask is a hard decision, so at one sample per pixel it alternates
-   * on and off along any edge that sits near it — which is what makes the
-   * strokes look broken and speckled rather than drawn. Deciding it on a finer
-   * grid and reading the distance field back bilinearly fixes it at the cause.
+   * on and off along any edge that sits near it — which is what makes strokes
+   * look broken and pixelated. Deciding it on a finer grid and reading the
+   * distance field back bilinearly fixes that at the cause.
    */
   setSize(width, height, scale = 1) {
     this.scale = scale;
@@ -346,14 +382,14 @@ export class LinePass {
     this.normalTarget.setSize(w, h);
     this.strengthTarget.setSize(w, h);
     this.maskTarget.setSize(w, h);
+    this.bridgedTarget.setSize(w, h);
     this.distTarget.setSize(w, h);
-    this.dilateTarget.setSize(w, h);
-    this.finalTarget.setSize(w, h);
+
     const texel = new THREE.Vector2(1 / w, 1 / h);
     this.edgeMaterial.uniforms.texel.value.copy(texel);
     this.maskMaterial.uniforms.texel.value.copy(texel);
+    this.bridgeMaterial.uniforms.texel.value.copy(texel);
     this.rowMaterial.uniforms.texel.value.copy(texel);
-    this.columnMaskMaterial.uniforms.texel.value.copy(texel);
     this.strokeMaterial.uniforms.texel.value.copy(texel);
     this.strokeMaterial.uniforms.scale.value = scale;
   }
@@ -380,16 +416,8 @@ export class LinePass {
     scene.overrideMaterial = null;
     scene.background = background;
 
-    /*
-     * Widths and gaps are all measured in the pass's own pixels. The mask is
-     * dilated by the stroke half-width plus a bridging margin, then eroded by
-     * that margin: gaps shorter than twice the margin close up, and the stroke
-     * comes out the width that was asked for.
-     */
-    const halfWidth = (Math.max(width, 0.1) / 2) * this.scale;
-    const bridge = 2.5 * this.scale;
-    const grow = halfWidth + bridge;
-    const radius = Math.min(Math.ceil(grow + 1), MAX_RADIUS);
+    const halfWidth = Math.max(width, 0.1) / 2;
+    const radius = Math.min(Math.ceil(halfWidth * this.scale + 1), MAX_RADIUS);
 
     // 1. edge strength
     const edge = this.edgeMaterial.uniforms;
@@ -406,31 +434,22 @@ export class LinePass {
     renderer.setRenderTarget(this.maskTarget);
     this.quad.render(renderer);
 
-    // 3. grow the mask by the stroke width plus the bridging margin
-    this.rowMaterial.uniforms.tMask.value = this.maskTarget.texture;
+    // 3. join up gaps that lie along a line
+    this.bridgeMaterial.uniforms.bridge.value = Math.min(3 * this.scale, MAX_BRIDGE);
+    this.quad.material = this.bridgeMaterial;
+    renderer.setRenderTarget(this.bridgedTarget);
+    this.quad.render(renderer);
+
+    // 4. distance along each row
     this.rowMaterial.uniforms.radius.value = radius;
-    this.rowMaterial.uniforms.invert.value = 0;
     this.quad.material = this.rowMaterial;
     renderer.setRenderTarget(this.distTarget);
     this.quad.render(renderer);
 
-    this.columnMaskMaterial.uniforms.radius.value = radius;
-    this.columnMaskMaterial.uniforms.limit.value = grow;
-    this.quad.material = this.columnMaskMaterial;
-    renderer.setRenderTarget(this.dilateTarget);
-    this.quad.render(renderer);
-
-    // 4. distance to the outside of that grown set, so it can be eroded back
-    this.rowMaterial.uniforms.tMask.value = this.dilateTarget.texture;
-    this.rowMaterial.uniforms.invert.value = 1;
-    this.quad.material = this.rowMaterial;
-    renderer.setRenderTarget(this.finalTarget);
-    this.quad.render(renderer);
-
-    // 5. erode by the margin, into a stroke, onto the canvas
+    // 5. add the column, into a stroke, onto the canvas
     const stroke = this.strokeMaterial.uniforms;
     stroke.radius.value = radius;
-    stroke.erode.value = bridge;
+    stroke.halfWidth.value = halfWidth;
     stroke.lineColor.value.set(lineColor);
     stroke.bgColor.value.set(bgColor);
     stroke.drawBackground.value = onlyLines ? 1 : 0;
