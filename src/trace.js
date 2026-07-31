@@ -153,6 +153,14 @@ function walk(startX, startY, marked, visited, width, height, reach) {
     }
     if (!next) break;
 
+    // a junction ends the path: carrying on through one turns two lines that
+    // cross into a single stroke that doubles back on itself
+    if (crossings(next[0], next[1], marked, width, height) >= 3) {
+      points.push(next);
+      visited[next[1] * width + next[0]] = 1;
+      break;
+    }
+
     dirX = next[0] - x;
     dirY = next[1] - y;
     const length = Math.hypot(dirX, dirY) || 1;
@@ -165,15 +173,109 @@ function walk(startX, startY, marked, visited, width, height, reach) {
   return points;
 }
 
-function degree(x, y, marked, width, height) {
-  let count = 0;
-  for (const [dx, dy] of NEIGHBOURS) {
+/**
+ * Removes the short stubs thinning leaves behind. A band that narrows to a
+ * point, or a place where two lines almost touch, thins to a main run with a
+ * couple of pixels hanging off it — and each of those walks as its own path,
+ * which is what ties the little knots.
+ */
+function prune(marked, width, height, maxLength = 5) {
+  const at = (x, y) => (x < 0 || y < 0 || x >= width || y >= height ? 0 : marked[y * width + x]);
+
+  for (let pass = 0; pass < 3; pass++) {
+    const ends = [];
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        if (marked[y * width + x] && crossings(x, y, marked, width, height) === 1) ends.push([x, y]);
+      }
+    }
+    if (!ends.length) return;
+
+    let removed = 0;
+    for (const [sx, sy] of ends) {
+      if (!marked[sy * width + sx]) continue;
+
+      const branch = [];
+      let x = sx;
+      let y = sy;
+
+      for (let step = 0; step <= maxLength; step++) {
+        branch.push([x, y]);
+        let next = null;
+        for (const [dx, dy] of NEIGHBOURS) {
+          const nx = x + dx;
+          const ny = y + dy;
+          if (!at(nx, ny)) continue;
+          if (branch.some(([bx, by]) => bx === nx && by === ny)) continue;
+          next = [nx, ny];
+          break;
+        }
+        if (!next) break;
+
+        // reached a junction: everything walked so far was a stub
+        if (crossings(next[0], next[1], marked, width, height) >= 3) {
+          for (const [bx, by] of branch) marked[by * width + bx] = 0;
+          removed += branch.length;
+          break;
+        }
+        x = next[0];
+        y = next[1];
+      }
+    }
+    if (!removed) return;
+  }
+}
+
+/**
+ * A moving average along the chain, endpoints held. Thinning returns a chain
+ * that steps between whole pixels, so a smooth arc arrives as a staircase with
+ * a pixel of jitter on it — and simplifying that keeps the jitter as genuine
+ * detail, which is what makes the curves look shaky rather than drawn.
+ */
+function smoothChain(points, passes = 2) {
+  if (points.length < 5) return points;
+
+  let current = points;
+  for (let pass = 0; pass < passes; pass++) {
+    const next = [current[0]];
+    for (let i = 1; i < current.length - 1; i++) {
+      const [ax, ay] = current[i - 1];
+      const [bx, by] = current[i];
+      const [cx, cy] = current[i + 1];
+      next.push([(ax + 2 * bx + cx) / 4, (ay + 2 * by + cy) / 4]);
+    }
+    next.push(current[current.length - 1]);
+    current = next;
+  }
+  return current;
+}
+
+/**
+ * Crossing number: how many separate runs of neighbours a pixel has, walking
+ * the ring around it. One means an end, two a point along a line, three or more
+ * a junction.
+ *
+ * Counting neighbours instead does not work on an eight-connected skeleton,
+ * where a line stepping diagonally has three neighbours at every step of the
+ * staircase. Using that as a junction test cuts the line at every step.
+ */
+function crossings(x, y, marked, width, height) {
+  const at = (dx, dy) => {
     const nx = x + dx;
     const ny = y + dy;
-    if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
-    if (marked[ny * width + nx]) count++;
-  }
-  return count;
+    return nx < 0 || ny < 0 || nx >= width || ny >= height ? 0 : marked[ny * width + nx];
+  };
+
+  // clockwise around the ring, back to the start
+  const ring = [
+    at(0, -1), at(1, -1), at(1, 0), at(1, 1),
+    at(0, 1), at(-1, 1), at(-1, 0), at(-1, -1),
+    at(0, -1),
+  ];
+
+  let runs = 0;
+  for (let i = 0; i < 8; i++) if (ring[i] === 0 && ring[i + 1] === 1) runs++;
+  return runs;
 }
 
 /** Douglas–Peucker, iterative so a long chain cannot blow the stack. */
@@ -231,11 +333,12 @@ export function traceMask(
   pixels,
   width,
   height,
-  { minPoints = 3, minLength = 5, tolerance = 0.6, reach = 7 } = {}
+  { minPoints = 3, minLength = 5, tolerance = 0.9, reach = 7 } = {}
 ) {
   const marked = new Uint8Array(width * height);
   for (let i = 0; i < width * height; i++) marked[i] = pixels[i * 4] > 127 ? 1 : 0;
   thin(marked, width, height);
+  prune(marked, width, height);
 
   const visited = new Uint8Array(width * height);
   const paths = [];
@@ -251,7 +354,7 @@ export function traceMask(
     }
     if (length < minLength) return;
 
-    paths.push(simplify(points, tolerance));
+    paths.push(simplify(smoothChain(points), tolerance));
   };
 
   // open runs first, started from their ends, so a line is one path rather than
@@ -260,7 +363,7 @@ export function traceMask(
     for (let x = 0; x < width; x++) {
       const i = y * width + x;
       if (!marked[i] || visited[i]) continue;
-      if (degree(x, y, marked, width, height) === 1) collect(x, y);
+      if (crossings(x, y, marked, width, height) === 1) collect(x, y);
     }
   }
 

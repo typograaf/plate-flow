@@ -264,7 +264,7 @@ const lineContext = lineLayer.getContext("2d");
 let tracedLines = null;
 let linesDirty = true;
 
-const TRACE_LIMIT = 1100; // longest side to trace at; paths scale up for free
+const TRACE_LIMIT = 1500; // longest side to trace at; paths scale up for free
 
 function traceLines(width, height, minLength) {
   const longest = Math.max(width, height);

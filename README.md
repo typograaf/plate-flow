@@ -147,6 +147,17 @@ Four things the detector needs, each of which was learned the hard way:
 - **Hysteresis, on a smoothed signal.** A hard threshold on a value that varies
   pixel to pixel dithers along every edge that sits near it. Clearly-an-edge
   pixels are kept outright, marginal ones only where they touch a clear one.
+- **Junctions found by crossing number, not neighbour count.** On an
+  eight-connected skeleton a line stepping diagonally has three neighbours at
+  every step of its staircase, so counting neighbours calls every step a
+  junction and cuts the line at each one. Counting how many separate runs of
+  neighbours a pixel has gives one for an end, two along a line, three or more
+  at a real junction.
+- **Smoothing the chain before simplifying.** Thinning returns a chain that
+  steps between whole pixels, so a smooth arc arrives as a staircase with a
+  pixel of jitter on it. Simplifying that directly keeps the jitter as genuine
+  detail and the curves come out shaky; a short moving average along the chain
+  removes it first.
 - **Thinning, by Zhang–Suen.** The mask comes out two or three pixels wide, and
   walking a band that wide gives several parallel chains per line — the drawing
   comes out furry. Suppressing non-maxima across the ridge is the obvious fix
