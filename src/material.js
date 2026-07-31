@@ -79,6 +79,8 @@ function makeSurfaceTexture(strength) {
 }
 
 /**
+ * The two surfaces, off one texture.
+ *
  * Glazed white porcelain: bright diffuse under a thin satin coat. White is the
  * hardest case for a rasteriser — nearly all of what you see on a white object
  * in a real studio is light that bounced off its neighbours — so this is the
@@ -88,24 +90,40 @@ function makeSurfaceTexture(strength) {
  * three-gpu-pathtracer shades a clearcoated surface black, and a material that
  * renders differently in the two passes is worse than a slightly simpler one —
  * the glaze comes from low roughness and sheen instead.
+ *
+ * Both are returned rather than one being switched over in place, because a
+ * transition has sheets and plates on screen in the same frame.
  */
-export function buildPlateMaterial(color = "#f2f0ec", roughness = 0.3, detail = 0.35) {
+export function buildMaterials(color = "#f2f0ec", roughness = 0.3, detail = 0.35) {
   const surface = makeSurfaceTexture(detail);
 
-  const material = new THREE.MeshPhysicalMaterial({
-    color: new THREE.Color(color),
-    roughness,
-    roughnessMap: surface.texture,
-    metalness: 0,
-    ior: 1.5,
-    specularIntensity: 1,
-    sheen: 0.3,
-    sheenRoughness: 0.55,
-    sheenColor: new THREE.Color("#fff0e2"),
-    envMapIntensity: 1.0,
-    side: THREE.FrontSide,
+  const make = (extra) =>
+    new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color(color),
+      roughness,
+      roughnessMap: surface.texture,
+      metalness: 0,
+      ior: 1.5,
+      specularIntensity: 1,
+      sheen: 0.3,
+      sheenRoughness: 0.55,
+      sheenColor: new THREE.Color("#fff0e2"),
+      envMapIntensity: 1.0,
+      side: THREE.FrontSide,
+      ...extra,
+    });
+
+  const plate = make();
+
+  /* Paper is thin enough to pass light, and that is a large part of reading as
+     paper rather than as a white card: a sheet with a lit one behind it glows
+     along the overlap instead of going flat grey. Glazed china does not. */
+  const paper = make({
+    transmission: 0.3,
+    thickness: 0.06,
+    ior: 1.33,
+    sheen: 0,
   });
 
-  material.userData.setDetail = surface.setStrength;
-  return material;
+  return { plate, paper, all: [plate, paper], setDetail: surface.setStrength };
 }

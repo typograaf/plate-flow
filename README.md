@@ -31,7 +31,9 @@ the damping ratio, from a dead-stop settle to a loose overshoot.
 
 | | |
 |---|---|
-| `object` | plate, or a sheet of paper in A-series proportion |
+| `object` | plate, or a sheet of paper in A-series proportion — a shortcut to either end of `change` |
+| `change` | scrubs between the two: 0 a stack of paper, 1 a stack of plates, empty in the middle |
+| `seconds` | how long `play` takes to run the change |
 | `curl` | how far the sheets bend; paper only |
 | `twist` | progressive spin along the sequence, so the stack fans |
 | `count` | how many in the sequence (8–96) |
@@ -62,6 +64,40 @@ the damping ratio, from a dead-stop settle to a loose overshoot.
 | `detail` | strength of the cast-surface scratches and mottle |
 | `backdrop` | background colour; the interface flips to light-on-dark when it gets dark |
 | `trace` | path-trace once nothing has moved for a moment |
+
+## The change
+
+`play` runs the sequence from one stack to the other: the sheets go from x to
+zero, then the plates grow from zero back to x. `change` is the same thing as a
+slider, so any point in it can be held and rendered, and the `object` select
+jumps to one end or the other.
+
+Both stacks exist at once, standing in the same slots. Neither could be the
+other repainted, because the crossover has sheets and plates in the same frame —
+so there are two pools of meshes and two materials, and what varies is how much
+of each is *there*. The tracer and the shadow pass walk only what is visible, so
+the stack that is not there costs nothing beyond the meshes sitting in the graph.
+
+Two things make it continuous rather than a countdown:
+
+- **Each object takes a slice of its half, not the whole of it.** A count is an
+  integer, so animating one gives twenty pops. Every object instead eases
+  through its own overlapping window — one is always mid-way — and the stack
+  reads as emptying rather than as decrementing. Sheets leave from the far end,
+  plates arrive at the near one, so both meet at the same slot in the middle.
+- **They grow in and sink out.** Scale alone has an object appear from a point
+  in mid-air; the small drop gives the eye a direction to read it by.
+
+Spacing and the camera fit are taken from **both** objects rather than from
+whichever is currently in the sequence. Deriving them from the current one would
+shift every slot the moment the change crossed the middle, and nothing moving is
+the whole point. Picking still uses the real shape of whichever the sequence is
+mostly made of — an ellipse for a plate, a rectangle for a sheet — and skips
+slots too far through the change to be worth grabbing.
+
+Measured as mean pixel difference between neighbouring steps across the whole
+run, the curve rises and falls smoothly over each half with no spike: the change
+has no frame in it that jumps.
 
 ## Export
 
@@ -248,9 +284,10 @@ those separations stay dark.
 
 - `src/layout.js` — the path. One arc-length parameterisation covers row,
   arc, ring and helix, plus the framing data the camera needs.
-- `src/shapes.js` — the objects. Each reports its own half-extents, so spacing,
-  the camera fit and picking work off the real shape: a plate picks against a
-  projected ellipse, a sheet against a projected rectangle.
+- `src/shapes.js` — the objects. Each reports its own half-extents, so picking
+  works off the real shape: a plate picks against a projected ellipse, a sheet
+  against a projected rectangle. Spacing and the camera fit take the larger of
+  the two, so a slot stays put whichever is standing in it.
 
 A sheet is a subdivided surface pushed into shape by a height function and then
 given thickness by repeating it underneath and stitching the rim.
@@ -271,15 +308,16 @@ was seven times that and read as card. Thickness is baked into the geometry
 rather than applied as a Y scale on the mesh, because scaling Y would squash
 the curl along with it and a thinner sheet would also be a flatter one.
 
-Paper also passes light. `transmission` goes on for sheets and off for china,
-which is most of why a sheet with a lit one behind it glows along the overlap
-instead of going flat grey. Each shape carries a pool of six variants handed out
+Paper also passes light. `transmission` is on for the sheet material and off for
+the china one, which is most of why a sheet with a lit one behind it glows along
+the overlap instead of going flat grey. Each shape carries a pool of six variants handed out
 by index, nudged and rotated slightly against each other, because identical
 copies read as one stamp repeated down the row and a hand-stacked pile is never
 flush.
-- `src/material.js` — the plate surface: matte terracotta under a thin satin
-  coat, warm sheen at grazing angles, and a procedural map of fine scratches
-  and mottle so it reads as cast rather than polished.
+- `src/material.js` — the two surfaces, off one texture: china under a thin
+  satin coat, warm sheen at grazing angles, and a procedural map of fine
+  scratches and mottle so it reads as cast rather than polished; and paper,
+  which is the same surface with transmission on and the sheen off.
 - `src/environment.js` — a procedurally painted equirectangular studio
   environment (mostly dark with one dominant softbox, which is what keeps the
   colour saturated instead of washing out), the screen-space gradient backdrop,

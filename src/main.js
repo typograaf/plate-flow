@@ -18,7 +18,7 @@ import {
   applyLighting,
   fitLights,
 } from "./environment.js";
-import { buildPlateMaterial } from "./material.js";
+import { buildMaterials } from "./material.js";
 import { computeLayout, layoutBounds, defaultView } from "./layout.js";
 import { plateShape, paperShape } from "./shapes.js";
 import { LinePass } from "./lines.js";
@@ -28,7 +28,8 @@ const MAX_PLATES = 96;
 const UP = new THREE.Vector3(0, 1, 0);
 
 const params = {
-  shape: 0, // 0 plate, 1 paper
+  morph: 1, // 0 a stack of paper, 1 a stack of plates, between them the change
+  seconds: 3.2, // how long the change takes to play
   curl: 0.5,
   twist: 0,
   count: 20,
@@ -276,7 +277,7 @@ let exporting = false;
 
 // ------------------------------------------------------------------ plates --
 
-const material = buildPlateMaterial(params.color, params.roughness, params.detail);
+const materials = buildMaterials(params.color, params.roughness, params.detail);
 
 const restPos = Array.from({ length: MAX_PLATES }, () => new THREE.Vector3());
 const restQuat = Array.from({ length: MAX_PLATES }, () => new THREE.Quaternion());
@@ -288,18 +289,50 @@ const target = new Float32Array(MAX_PLATES);
    sequence can be sculpted rather than only poked. */
 const offset = new Float32Array(MAX_PLATES);
 
-/* Separate meshes rather than one InstancedMesh: the BVH the path tracer
-   builds does not expand instances, and 96 draw calls cost nothing here. */
-const plateGroup = new THREE.Group();
-scene.add(plateGroup);
-const plates = [];
+/*
+ * Separate meshes rather than one InstancedMesh: the BVH the path tracer builds
+ * does not expand instances, and a few hundred draw calls cost nothing here.
+ *
+ * Two stacks, standing in the same slots. The change from one to the other has
+ * both on screen at once, so neither can be the other repainted — but the tracer
+ * and the shadow pass only walk what is visible, so a stack that is not there
+ * costs nothing beyond the meshes sitting in the graph.
+ */
+const stacks = [
+  {
+    name: "paper",
+    group: new THREE.Group(),
+    meshes: [],
+    material: materials.paper,
+  },
+  {
+    name: "plate",
+    group: new THREE.Group(),
+    meshes: [],
+    material: materials.plate,
+  },
+];
+for (const stack of stacks) scene.add(stack.group);
 
 const shapes = {};
-let shape = { variants: [], radiusX: 1.07, radiusZ: 1.07, round: true };
+const FALLBACK = { variants: [], radiusX: 1.07, radiusZ: 1.07, round: true };
+
+/* One spacing and one extent for the whole sequence, taken from both objects
+   rather than from whichever is currently in it. Deriving them from the current
+   object would shift every slot the moment a change crossed the middle, and
+   nothing moving is the entire point. */
+const sequence = { diameter: 2.14, extent: 1.07 };
+let loaded = false;
 let hovered = -1;
 
 const tmpQuat = new THREE.Quaternion();
 const tiltAxis = new THREE.Vector3(1, 0, 0);
+
+/** Which object governs picking: whichever the sequence is mostly made of. */
+function activeShape() {
+  if (!loaded) return FALLBACK;
+  return params.morph >= 0.5 ? shapes.plate : shapes.paper;
+}
 
 new GLTFLoader().load("/plate.glb", (gltf) => {
   let geometry = null;
@@ -314,49 +347,74 @@ new GLTFLoader().load("/plate.glb", (gltf) => {
 
   shapes.plate = plateShape(geometry);
   shapes.paper = paperShape(params.curl, params.thick);
-  shape = params.shape >= 0.5 ? shapes.paper : shapes.plate;
 
-  for (let i = 0; i < MAX_PLATES; i++) {
-    const mesh = new THREE.Mesh(shape.variants[i % shape.variants.length], material);
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
-    mesh.visible = i < params.count;
-    plateGroup.add(mesh);
-    plates.push(mesh);
+  sequence.diameter = Math.max(shapes.plate.radiusX, shapes.paper.radiusX) * 2;
+  sequence.extent = Math.max(
+    shapes.plate.radiusX,
+    shapes.plate.radiusZ,
+    shapes.paper.radiusX,
+    shapes.paper.radiusZ
+  );
+
+  for (const stack of stacks) {
+    const variants = shapes[stack.name].variants;
+    for (let i = 0; i < MAX_PLATES; i++) {
+      const mesh = new THREE.Mesh(variants[i % variants.length], stack.material);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.visible = false; // the loop below decides, from how present it is
+      stack.group.add(mesh);
+      stack.meshes.push(mesh);
+    }
   }
 
+  loaded = true;
   rebuild(true);
 });
 
 /**
- * Swap the object the sequence is built from, keeping the arrangement. Sheets
- * are handed out from the variant pool by index, so neighbours never carry the
- * same curl.
+ * Re-cut the sheets after a curl or thickness change. Sheets are handed out
+ * from the variant pool by index, so neighbours never carry the same curl.
  */
-function setShape(rebuildPaper = false) {
-  if (!shapes.plate) return;
+function refreshPaper() {
+  if (!loaded) return;
+  for (const geometry of shapes.paper.variants) geometry.dispose();
+  shapes.paper = paperShape(params.curl, params.thick);
 
-  if (rebuildPaper) {
-    for (const geometry of shapes.paper.variants) geometry.dispose();
-    shapes.paper = paperShape(params.curl, params.thick);
+  const [paperStack] = stacks;
+  const variants = shapes.paper.variants;
+  for (let i = 0; i < paperStack.meshes.length; i++) {
+    paperStack.meshes[i].geometry = variants[i % variants.length];
   }
+  markChanged();
+}
 
-  shape = params.shape >= 0.5 ? shapes.paper : shapes.plate;
-  for (let i = 0; i < plates.length; i++) {
-    plates[i].geometry = shape.variants[i % shape.variants.length];
+/*
+ * The change from one stack to the other. `morph` runs 0 to 1: sheets have the
+ * first half, plates the second, so the sequence empties to nothing in the
+ * middle and fills again — x to 0, then 0 to x.
+ *
+ * Each object takes a slice of its half rather than the whole of it, and eases
+ * through that slice. Without the stagger a count is an integer and the change
+ * is twenty pops; with it, one object is always mid-way and the stack reads as
+ * emptying rather than as counting down. Sheets go from the far end back, plates
+ * arrive from the near end, so both meet at the same place in the middle.
+ */
+const SLICE = 0.55; // how much of its half one object takes to arrive or leave
+
+function slice(u, i, count) {
+  const last = Math.max(count - 1, 1);
+  const start = (i / last) * (1 - SLICE);
+  return THREE.MathUtils.smoothstep(u, start, start + SLICE);
+}
+
+/** How much of the object in slot `i` is there: 0 gone, 1 whole. */
+function presence(name, i) {
+  if (name === "paper") {
+    const u = THREE.MathUtils.clamp(params.morph * 2, 0, 1);
+    return 1 - slice(u, params.count - 1 - i, params.count);
   }
-
-  /* Paper is thin enough to pass light, and that is a large part of reading as
-     paper rather than as a white card: a sheet with a lit one behind it glows
-     along the overlap instead of going flat grey. Glazed china does not. */
-  const paper = shape.name === "paper";
-  material.transmission = paper ? 0.3 : 0;
-  material.thickness = paper ? 0.06 : 0;
-  material.ior = paper ? 1.33 : 1.5;
-  material.sheen = paper ? 0 : 0.3;
-  material.needsUpdate = true;
-
-  rebuild();
+  return slice(THREE.MathUtils.clamp(params.morph * 2 - 1, 0, 1), i, params.count);
 }
 
 let fitted = 1; // camera distance that frames the current layout at zoom 1
@@ -371,7 +429,7 @@ function updateLighting() {
 }
 
 function rebuild(frameCamera = false) {
-  computeLayout(params, shape.radiusX * 2, restPos, restQuat);
+  computeLayout(params, sequence.diameter, restPos, restQuat);
   for (let i = 0; i < params.count; i++) livePos[i].copy(restPos[i]);
   // plates dropped by a lower count must not come back still displaced
   for (let i = params.count; i < MAX_PLATES; i++) {
@@ -379,13 +437,13 @@ function rebuild(frameCamera = false) {
     liftVel[i] = 0;
     offset[i] = 0;
   }
-  for (let i = 0; i < plates.length; i++) plates[i].visible = i < params.count;
+  // slots past the end go now; the ones in front of it are the loop's to show,
+  // which is where how present they are gets a say
+  for (const stack of stacks) {
+    for (let i = params.count; i < stack.meshes.length; i++) stack.meshes[i].visible = false;
+  }
 
-  const { center, radius, axis, side } = layoutBounds(
-    restPos,
-    params.count,
-    Math.max(shape.radiusX, shape.radiusZ)
-  );
+  const { center, radius, axis, side } = layoutBounds(restPos, params.count, sequence.extent);
   lightCenter.copy(center);
   lightRadius = radius;
   updateLighting();
@@ -436,7 +494,7 @@ function fitDistance(dir, center) {
   if (fitRight.lengthSq() < 1e-6) fitRight.set(1, 0, 0);
   fitUp.crossVectors(dir, fitRight).normalize();
 
-  const extent = Math.max(shape.radiusX, shape.radiusZ);
+  const extent = sequence.extent;
   const r = extent * 1.8;
   let distance = extent * 4;
 
@@ -526,8 +584,8 @@ canvas.addEventListener("pointermove", (e) => {
   if (dragIndex < 0) return;
   dragAmount = THREE.MathUtils.clamp(
     dragOffset(dragIndex) - dragGrab,
-    -shape.radiusX * 8,
-    shape.radiusX * 12
+    -sequence.extent * 8,
+    sequence.extent * 12
   );
   markChanged();
 });
@@ -586,12 +644,17 @@ const PLATE_Z = new THREE.Vector3(0, 0, 1);
  * overlap, the nearest to the camera is the one you are looking at.
  */
 function pickPlate() {
-  if (!plates.length || !pointerInside) return -1;
+  if (!loaded || !pointerInside) return -1;
 
+  const shape = activeShape();
   let best = -1;
   let bestDepth = Infinity;
 
   for (let i = 0; i < params.count; i++) {
+    // a slot part-way through the change is a shrunken object, and one at the
+    // empty middle holds nothing at all: neither is something to grab
+    if (presence("paper", i) + presence("plate", i) < 0.35) continue;
+
     pickCenter.copy(livePos[i]).project(camera);
     if (pickCenter.z > 1) continue; // behind the camera
 
@@ -671,7 +734,8 @@ document.getElementById("panelToggle").addEventListener("click", () => {
  * as you left it, and in a field in the panel you can copy out and paste back.
  */
 const NUMERIC_KEYS = [
-  "shape",
+  "morph",
+  "seconds",
   "curl",
   "twist",
   "count",
@@ -735,6 +799,13 @@ function deserialize(raw) {
   for (const key of NUMERIC_KEYS) {
     const value = parseFloat(values.get(key));
     if (Number.isFinite(value)) params[key] = value;
+  }
+
+  // settings saved before the change existed named an object rather than a
+  // point between two, so read the old key as one end or the other
+  if (!values.has("morph")) {
+    const legacy = parseFloat(values.get("shape"));
+    if (Number.isFinite(legacy)) params.morph = legacy >= 0.5 ? 0 : 1;
   }
   for (const key of ["color", "bg", "ink"]) {
     const value = values.get(key);
@@ -803,6 +874,7 @@ function bindSlider(id, key, format, onChange) {
     updateBrushHud();
     writeHash();
   });
+  return sync; // for the few that something other than the user also moves
 }
 
 function bindColor(id, key, apply) {
@@ -829,8 +901,7 @@ const themeColor = new THREE.Color();
 /** Flip the interface to light-on-dark when the backdrop gets dark. */
 function applyTheme(value) {
   themeColor.set(value);
-  const luminance =
-    0.2126 * themeColor.r + 0.7152 * themeColor.g + 0.0722 * themeColor.b;
+  const luminance = 0.2126 * themeColor.r + 0.7152 * themeColor.g + 0.0722 * themeColor.b;
   document.body.dataset.theme = luminance < 0.16 ? "dark" : "light";
 }
 
@@ -840,17 +911,30 @@ const f2 = (v) => v.toFixed(2);
 readSettings();
 
 // form
-bindSlider("count", "count", (v) => String(v), () => rebuild());
+bindSlider(
+  "count",
+  "count",
+  (v) => String(v),
+  () => rebuild()
+);
 bindSlider("spread", "spread", f2, () => rebuild());
 bindSlider("curve", "curve", f2, () => rebuild());
 bindSlider("rise", "rise", f2, () => rebuild());
-bindSlider("tilt", "tilt", (v) => `${v}°`, () => rebuild());
-bindSlider("thick", "thick", f2, () => {
-  if (params.shape >= 0.5) setShape(true);
-  else markChanged();
-});
+bindSlider(
+  "tilt",
+  "tilt",
+  (v) => `${v}°`,
+  () => rebuild()
+);
+// sheets carry their thickness in the geometry, plates in the scale
+bindSlider("thick", "thick", f2, () => refreshPaper());
 // motion
-bindSlider("brush", "brush", (v) => v.toFixed(1), () => markChanged());
+bindSlider(
+  "brush",
+  "brush",
+  (v) => v.toFixed(1),
+  () => markChanged()
+);
 bindSlider("bounce", "bounce", f2, () => markChanged());
 // light
 const relight = () => {
@@ -869,29 +953,85 @@ bindSlider("bounces", "bounces", (v) => String(Math.round(v)), relight);
 bindSlider("denoise", "denoise", f2, () => markChanged(false));
 // surface
 bindSlider("roughness", "roughness", f2, () => {
-  material.roughness = params.roughness;
+  for (const m of materials.all) m.roughness = params.roughness;
   markChanged(false);
 });
-bindSlider("width", "width", (v) => String(Math.round(v)), () => {});
-bindSlider("over", "over", (v) => `${Math.round(v)}x`, () => {});
+bindSlider(
+  "width",
+  "width",
+  (v) => String(Math.round(v)),
+  () => {}
+);
+bindSlider(
+  "over",
+  "over",
+  (v) => `${Math.round(v)}x`,
+  () => {}
+);
+
+/*
+ * The change between the two stacks, and the slider that scrubs it. The select
+ * is a shortcut to one end or the other: there is one piece of state here, not
+ * a mode and a position within it, so a scrub and a jump cannot disagree.
+ */
+const syncMorph = bindSlider(
+  "morph",
+  "morph",
+  (v) => (v <= 0 ? "paper" : v >= 1 ? "plates" : `${Math.round(v * 100)}%`),
+  () => {
+    setPlaying(0);
+    markChanged();
+    syncShape();
+  }
+);
+bindSlider(
+  "seconds",
+  "seconds",
+  (v) => `${v.toFixed(1)}s`,
+  () => {}
+);
 
 const shapeSelect = document.getElementById("shape");
 const syncShape = () => {
-  shapeSelect.value = params.shape >= 0.5 ? "1" : "0";
+  shapeSelect.value = params.morph >= 0.5 ? "1" : "0";
 };
 syncShape();
 syncers.push(syncShape);
 shapeSelect.addEventListener("change", () => {
-  params.shape = parseFloat(shapeSelect.value);
-  setShape();
+  params.morph = parseFloat(shapeSelect.value);
+  setPlaying(0);
+  syncMorph();
+  markChanged();
   writeHash();
 });
 
-// regenerating six sheets is a few milliseconds, so it can ride the slider
-bindSlider("curl", "curl", f2, () => {
-  if (params.shape >= 0.5) setShape(true);
+/* Playing it is a direction rather than a flag, so the button runs it back the
+   other way once it has arrived — there is nowhere else for it to go. */
+let playing = 0;
+const playButton = document.getElementById("play");
+
+function setPlaying(direction) {
+  playing = direction;
+  playButton.textContent = direction ? "stop" : "play";
+}
+
+playButton.addEventListener("click", () => {
+  if (playing) {
+    setPlaying(0);
+    writeHash();
+    return;
+  }
+  setPlaying(params.morph >= 0.999 ? -1 : 1);
 });
-bindSlider("twist", "twist", (v) => `${Math.round(v)}°`, () => rebuild());
+
+// regenerating six sheets is a few milliseconds, so it can ride the slider
+bindSlider("curl", "curl", f2, () => refreshPaper());
+bindSlider(
+  "twist",
+  "twist",
+  (v) => `${Math.round(v)}°`,
+  () => rebuild()
+);
 
 const linesSelect = document.getElementById("lines");
 const syncLines = () => {
@@ -907,7 +1047,12 @@ linesSelect.addEventListener("change", () => {
 bindSlider("lineWidth", "lineWidth", f2, () => markChanged(false));
 bindSlider("edges", "edges", f2, () => markChanged(false));
 bindSlider("creases", "creases", f2, () => markChanged(false));
-bindSlider("minLine", "minLine", (v) => `${Math.round(v)}px`, () => markChanged(false));
+bindSlider(
+  "minLine",
+  "minLine",
+  (v) => `${Math.round(v)}px`,
+  () => markChanged(false)
+);
 
 const formatSelect = document.getElementById("format");
 const syncFormat = () => {
@@ -955,15 +1100,22 @@ alphaToggle.addEventListener("change", () => {
   params.alpha = alphaToggle.checked ? 1 : 0;
   writeHash();
 });
-bindSlider("shots", "shots", (v) => String(Math.round(v)), () => {});
+bindSlider(
+  "shots",
+  "shots",
+  (v) => String(Math.round(v)),
+  () => {}
+);
 bindSlider("detail", "detail", f2, () => {
-  material.userData.setDetail(params.detail);
+  materials.setDetail(params.detail);
   markChanged(false);
 });
-// the material was built before the saved settings were read
-material.roughness = params.roughness;
-material.userData.setDetail(params.detail);
-bindColor("color", "color", (value) => material.color.set(value));
+// the materials were built before the saved settings were read
+for (const m of materials.all) m.roughness = params.roughness;
+materials.setDetail(params.detail);
+bindColor("color", "color", (value) => {
+  for (const m of materials.all) m.color.set(value);
+});
 bindColor("ink", "ink", () => {}); // read at draw time; bindColor marks the change
 bindColor("bg", "bg", (value) => {
   setBackdropColor(backdrop, value);
@@ -979,10 +1131,11 @@ bindColor("bg", "bg", (value) => {
 /** Take a pasted settings string and put the whole scene back where it was. */
 function applySettings(raw) {
   if (!deserialize(raw)) return;
-  material.roughness = params.roughness;
-  material.userData.setDetail(params.detail);
+  for (const m of materials.all) m.roughness = params.roughness;
+  materials.setDetail(params.detail);
+  setPlaying(0);
   syncSliders();
-  setShape(true);
+  refreshPaper();
   onResize();
   updateBrushHud();
   rebuild(true);
@@ -1094,7 +1247,10 @@ async function beginExport() {
   exportOutput = { width: outW, height: outH };
   exportOversample = over;
 
-  exportRestore = { pixelRatio: renderer.getPixelRatio(), renderScale: pathTracer.renderScale };
+  exportRestore = {
+    pixelRatio: renderer.getPixelRatio(),
+    renderScale: pathTracer.renderScale,
+  };
   exporting = true;
   exportPhase = "setup";
   exportCancel = false;
@@ -1205,6 +1361,7 @@ exportButton.addEventListener("click", () => {
     exportCancel = true;
     return;
   }
+  setPlaying(0); // a render is one moment, so stop moving through them
   if (Math.round(params.format) === 1) exportSVG();
   else beginExport();
 });
@@ -1262,7 +1419,9 @@ function exportSVG() {
         normal: params.creases,
         minLength: traced,
       });
-      const paths = traceMask(mask.pixels, mask.width, mask.height, { minLength: traced });
+      const paths = traceMask(mask.pixels, mask.width, mask.height, {
+        minLength: traced,
+      });
       const svg = buildSVG(paths, {
         width: outW,
         height: outH,
@@ -1355,6 +1514,21 @@ function animate() {
   const time = clock.elapsedTime;
   const now = performance.now();
 
+  if (playing) {
+    params.morph = THREE.MathUtils.clamp(
+      params.morph + (playing * dt) / Math.max(params.seconds, 0.1),
+      0,
+      1
+    );
+    if (params.morph <= 0 || params.morph >= 1) {
+      setPlaying(0);
+      writeHash();
+    }
+    syncMorph();
+    syncShape();
+    markChanged();
+  }
+
   hovered = dragIndex >= 0 ? dragIndex : pickPlate();
   if (dragIndex < 0) canvas.style.cursor = hovered >= 0 ? "grab" : "";
 
@@ -1362,8 +1536,7 @@ function animate() {
   const omega = 18;
   const zeta = THREE.MathUtils.lerp(1.0, 0.3, params.bounce);
   for (let i = 0; i < params.count; i++) {
-    target[i] =
-      offset[i] + (dragIndex < 0 ? 0 : brushWeight(Math.abs(i - dragIndex)) * dragAmount);
+    target[i] = offset[i] + (dragIndex < 0 ? 0 : brushWeight(Math.abs(i - dragIndex)) * dragAmount);
     const accel = omega * omega * (target[i] - lift[i]) - 2 * zeta * omega * liftVel[i];
     liftVel[i] += accel * dt;
     lift[i] += liftVel[i] * dt;
@@ -1381,22 +1554,34 @@ function animate() {
       // threshold, so lines get a still scene to be found in
       const float = params.lines >= 0.5 ? 0 : Math.sin(time * 0.5 + i * 0.55) * 0.07;
       const h = lift[i];
-      const mesh = plates[i];
-      if (!mesh) break;
-
-      mesh.position.copy(restPos[i]).addScaledVector(UP, h + float);
-      livePos[i].copy(mesh.position);
+      livePos[i].copy(restPos[i]).addScaledVector(UP, h + float);
       // displaced plates lean and swell a hair, so a pull reads as a gesture
       tmpQuat.setFromAxisAngle(tiltAxis, h * 0.05 + float * 0.12);
-      mesh.quaternion.copy(restQuat[i]).multiply(tmpQuat);
       const s = 1 + h * 0.012;
-      // paper carries its thickness in the geometry, so scaling Y here would
-      // only flatten its curl
-      mesh.scale.set(s, shape.name === "paper" ? s : s * params.thick, s);
+
+      for (const stack of stacks) {
+        const mesh = stack.meshes[i];
+        if (!mesh) break;
+
+        /* An object arrives by growing into its slot and sinking away out of
+           it. Scale alone would have it appear from a point in mid-air; the
+           drop gives the eye a direction, and the two together are what carry
+           one stack out and the other in without a cut anywhere. */
+        const there = presence(stack.name, i);
+        mesh.visible = there > 0.004;
+        if (!mesh.visible) continue;
+
+        mesh.position.copy(livePos[i]).addScaledVector(UP, -(1 - there) * sequence.extent * 0.4);
+        mesh.quaternion.copy(restQuat[i]).multiply(tmpQuat);
+        // paper carries its thickness in the geometry, so scaling Y here would
+        // only flatten its curl
+        const y = stack.name === "paper" ? s : s * params.thick;
+        mesh.scale.set(s * there, y * there, s * there);
+      }
     }
   }
 
-  const busy = dragIndex >= 0 || cameraMoved || !settled();
+  const busy = playing !== 0 || dragIndex >= 0 || cameraMoved || !settled();
   if (busy) {
     idleSince = 0;
   } else if (idleSince === 0) {
@@ -1433,7 +1618,7 @@ function animate() {
     } else if (
       params.trace >= 0.5 &&
       Math.round(params.lines) !== 1 && // nothing to trace for: lines replace it
-      plates.length &&
+      loaded &&
       idleSince &&
       now - idleSince > IDLE_MS
     ) {
