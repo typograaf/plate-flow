@@ -22,6 +22,7 @@ import { buildPlateMaterial } from "./material.js";
 import { computeLayout, layoutBounds, defaultView } from "./layout.js";
 import { plateShape, paperShape } from "./shapes.js";
 import { LinePass } from "./lines.js";
+import { traceMask, buildSVG } from "./trace.js";
 
 const MAX_PLATES = 96;
 const UP = new THREE.Vector3(0, 1, 0);
@@ -55,6 +56,7 @@ const params = {
   shots: 1500,
   alpha: 1,
   engine: 0, // 0 path traced, 1 raster
+  format: 0, // 0 png, 1 svg
   lines: 0, // 0 off, 1 lines only, 2 lines over the render
   lineWidth: 1,
   edges: 0.5,
@@ -695,6 +697,7 @@ const NUMERIC_KEYS = [
   "shots",
   "alpha",
   "engine",
+  "format",
   "lines",
   "lineWidth",
   "edges",
@@ -901,6 +904,17 @@ linesSelect.addEventListener("change", () => {
 bindSlider("lineWidth", "lineWidth", f2, () => markChanged(false));
 bindSlider("edges", "edges", f2, () => markChanged(false));
 bindSlider("creases", "creases", f2, () => markChanged(false));
+
+const formatSelect = document.getElementById("format");
+const syncFormat = () => {
+  formatSelect.value = String(Math.round(params.format));
+};
+syncFormat();
+syncers.push(syncFormat);
+formatSelect.addEventListener("change", () => {
+  params.format = parseFloat(formatSelect.value);
+  writeHash();
+});
 
 const engineSelect = document.getElementById("engine");
 const syncEngine = () => {
@@ -1187,8 +1201,85 @@ exportButton.addEventListener("click", () => {
     exportCancel = true;
     return;
   }
-  beginExport();
+  if (Math.round(params.format) === 1) exportSVG();
+  else beginExport();
 });
+
+function download(text, mime, extension) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  const blob = new Blob([text], { type: mime });
+  const link = document.createElement("a");
+  link.download = `plate-flow-${stamp}${extension}`;
+  link.href = URL.createObjectURL(blob);
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+/*
+ * Vector export. The line pass already produces a one-pixel skeleton on its way
+ * to a stroke, which is exactly what a tracer wants: walking that gives
+ * centrelines, so the stroke width stays a property of the path and can be
+ * changed afterwards. Tracing the drawn stroke instead — what an image tracer
+ * would do — would return the outline of every line, two paths each, filled.
+ *
+ * None of the shading matters here, so there is nothing to accumulate and no
+ * reason to consult the engine: it is one frame and a walk over the mask.
+ */
+function exportSVG() {
+  const frame = viewportSize();
+  const ratio = params.aspect > 0 ? params.aspect : frame.width / frame.height;
+  const outW = Math.round(params.width);
+  const outH = Math.max(1, Math.round(outW / ratio));
+
+  // the trace only needs enough resolution to place the paths; the output is
+  // resolution-independent once it is curves
+  const traceW = Math.min(outW, 2200);
+  const traceH = Math.max(1, Math.round(traceW / ratio));
+
+  const restore = { pixelRatio: renderer.getPixelRatio() };
+  exporting = true;
+  exportPhase = "svg";
+  controls.enabled = false;
+  exportButton.textContent = "tracing";
+  setStatus(`tracing ${outW}x${outH}`);
+
+  renderer.setPixelRatio(1);
+  renderer.setSize(traceW, traceH, false);
+  camera.aspect = traceW / traceH;
+  camera.updateProjectionMatrix();
+  linePass.setSize(traceW, traceH, 1);
+
+  // give the status a frame to paint before the walk blocks the main thread
+  requestAnimationFrame(() => {
+    try {
+      const mask = linePass.readMask(renderer, scene, camera, {
+        depth: params.edges,
+        normal: params.creases,
+      });
+      const paths = traceMask(mask.pixels, mask.width, mask.height);
+      const svg = buildSVG(paths, {
+        width: outW,
+        height: outH,
+        scale: traceW / outW,
+        stroke: params.ink,
+        strokeWidth: +params.lineWidth.toFixed(2),
+        background: params.alpha >= 0.5 ? null : params.bg,
+      });
+      download(svg, "image/svg+xml", ".svg");
+      setStatus(`traced ${paths.length} paths`);
+    } catch (error) {
+      console.error("Plate Flow: could not trace the lines", error);
+      setStatus("tracing failed");
+    } finally {
+      exporting = false;
+      exportPhase = "idle";
+      renderer.setPixelRatio(restore.pixelRatio);
+      controls.enabled = true;
+      exportButton.textContent = "render";
+      onResize();
+    }
+  });
+}
 
 // -------------------------------------------------------------------- loop --
 
@@ -1304,8 +1395,8 @@ function animate() {
     idleSince = now;
   }
 
-  if (exporting && exportPhase === "setup") {
-    // still handing the scene over; keep something on screen meanwhile
+  if (exporting && exportPhase !== "render") {
+    // handing the scene over, or tracing: keep something on screen meanwhile
     composer.render();
   } else if (exporting) {
     if (mode === "tracing" && tracerReady) {

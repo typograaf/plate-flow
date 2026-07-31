@@ -172,6 +172,26 @@ thresholds are ever retuned:
 Lines export like anything else, and `lines only` with `alpha` gives line art on
 a transparent background, antialiased by the oversample.
 
+## Vector
+
+Setting the export `format` to `svg lines` writes paths instead of pixels.
+
+The mask is already what a tracer wants: a one-pixel skeleton, not a filled
+shape. So the walk follows that skeleton and emits **centrelines**, which keeps
+the stroke width a property of the path — editable afterwards, and round-capped
+by SVG itself. Handing the drawn stroke to an image tracer instead would return
+the *outline* of every line, two filled paths each, with no width to change.
+
+Chains are thinned by Douglas–Peucker and written as quadratic segments through
+the midpoints, so a staircase of pixels comes back as a curve. The walker steps
+over short breaks, but only towards where the chain was already heading — a gap
+along a line lies ahead of it, and the space between two parallel lines lies to
+the side, so that one never gets crossed. Runs too short to be a line are
+dropped rather than exported as dots.
+
+None of the shading matters here, so `engine` is ignored and there is nothing to
+accumulate: it is one frame and a walk over the mask.
+
 ## Settings
 
 Everything above, plus the camera angle and zoom, round-trips through one

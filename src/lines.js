@@ -66,6 +66,15 @@ export class LinePass {
     this.finalTarget = buffer(THREE.LinearFilter);
     this.scale = 1;
 
+    // readPixels is only guaranteed for RGBA8, so the mask is copied into one
+    // before it comes back to the CPU
+    this.readTarget = new THREE.WebGLRenderTarget(1, 1, {
+      depthBuffer: false,
+      stencilBuffer: false,
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+    });
+
     const screenVertex = /* glsl */ `
       varying vec2 vUv;
       void main() {
@@ -329,7 +338,52 @@ export class LinePass {
       `,
     });
 
+    this.copyMaterial = new THREE.ShaderMaterial({
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+      uniforms: { tMap: { value: null } },
+      vertexShader: screenVertex,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D tMap;
+        varying vec2 vUv;
+        void main() {
+          float v = texture2D(tMap, vUv).r;
+          gl_FragColor = vec4(vec3(v), 1.0);
+        }
+      `,
+    });
+
     this.quad = new FullScreenQuad(this.edgeMaterial);
+  }
+
+  /**
+   * The mask on its own, as bytes, for tracing to paths. This is the one-pixel
+   * skeleton before it is grown into a stroke — which is exactly what a vector
+   * wants, since the stroke width belongs to the path rather than the pixels.
+   */
+  readMask(renderer, scene, camera, options) {
+    this.buildMask(renderer, scene, camera, options);
+
+    const width = this.maskTarget.width;
+    const height = this.maskTarget.height;
+    this.readTarget.setSize(width, height);
+    this.copyMaterial.uniforms.tMap.value = this.maskTarget.texture;
+    this.quad.material = this.copyMaterial;
+    renderer.setRenderTarget(this.readTarget);
+    this.quad.render(renderer);
+
+    const raw = new Uint8Array(width * height * 4);
+    renderer.readRenderTargetPixels(this.readTarget, 0, 0, width, height, raw);
+    renderer.setRenderTarget(null);
+
+    // readPixels starts at the bottom left; images start at the top left
+    const pixels = new Uint8Array(raw.length);
+    const stride = width * 4;
+    for (let y = 0; y < height; y++) {
+      pixels.set(raw.subarray((height - 1 - y) * stride, (height - y) * stride), y * stride);
+    }
+    return { pixels, width, height };
   }
 
   /**
@@ -359,20 +413,16 @@ export class LinePass {
   }
 
   /**
-   * @param {object} options
-   *   `onlyLines` draws the background too, replacing whatever is on the canvas;
-   *   otherwise the lines are laid over what is already there.
+   * The front half of the pipeline: normals and depth, edge strength, and the
+   * thresholded mask. Shared, because tracing to paths wants to stop here.
    */
-  render(renderer, scene, camera, options) {
-    const { onlyLines, transparent, width, depth, normal, lineColor, bgColor } = options;
+  buildMask(renderer, scene, camera, options) {
+    const { depth, normal } = options;
 
-    // 0. normals and depth
     const background = scene.background;
     scene.background = null;
     scene.overrideMaterial = this.normalMaterial;
 
-    const previousTarget = renderer.getRenderTarget();
-    const autoClear = renderer.autoClear;
     renderer.setRenderTarget(this.normalTarget);
     renderer.clear(true, true, false);
     renderer.render(scene, camera);
@@ -380,18 +430,6 @@ export class LinePass {
     scene.overrideMaterial = null;
     scene.background = background;
 
-    /*
-     * Widths and gaps are all measured in the pass's own pixels. The mask is
-     * dilated by the stroke half-width plus a bridging margin, then eroded by
-     * that margin: gaps shorter than twice the margin close up, and the stroke
-     * comes out the width that was asked for.
-     */
-    const halfWidth = (Math.max(width, 0.1) / 2) * this.scale;
-    const bridge = 2.5 * this.scale;
-    const grow = halfWidth + bridge;
-    const radius = Math.min(Math.ceil(grow + 1), MAX_RADIUS);
-
-    // 1. edge strength
     const edge = this.edgeMaterial.uniforms;
     edge.cameraNear.value = camera.near;
     edge.cameraFar.value = camera.far;
@@ -401,12 +439,36 @@ export class LinePass {
     renderer.setRenderTarget(this.strengthTarget);
     this.quad.render(renderer);
 
-    // 2. smoothed, then thresholded with hysteresis
     this.quad.material = this.maskMaterial;
     renderer.setRenderTarget(this.maskTarget);
     this.quad.render(renderer);
+  }
 
-    // 3. grow the mask by the stroke width plus the bridging margin
+  /**
+   * @param {object} options
+   *   `onlyLines` draws the background too, replacing whatever is on the canvas;
+   *   otherwise the lines are laid over what is already there.
+   */
+  render(renderer, scene, camera, options) {
+    const { onlyLines, transparent, width, lineColor, bgColor } = options;
+
+    const previousTarget = renderer.getRenderTarget();
+    const autoClear = renderer.autoClear;
+
+    this.buildMask(renderer, scene, camera, options);
+
+    /*
+     * Widths and gaps are measured in the pass's own pixels. The mask is
+     * dilated by the stroke half-width plus a bridging margin, then eroded by
+     * the margin: gaps shorter than twice it close up, and the stroke comes out
+     * the width that was asked for.
+     */
+    const halfWidth = (Math.max(width, 0.1) / 2) * this.scale;
+    const bridge = 2.5 * this.scale;
+    const grow = halfWidth + bridge;
+    const radius = Math.min(Math.ceil(grow + 1), MAX_RADIUS);
+
+    // grow the mask by the stroke width plus the bridging margin
     this.rowMaterial.uniforms.tMask.value = this.maskTarget.texture;
     this.rowMaterial.uniforms.radius.value = radius;
     this.rowMaterial.uniforms.invert.value = 0;
@@ -420,14 +482,14 @@ export class LinePass {
     renderer.setRenderTarget(this.dilateTarget);
     this.quad.render(renderer);
 
-    // 4. distance to the outside of that grown set, so it can be eroded back
+    // distance to the outside of that grown set, so it can be eroded back
     this.rowMaterial.uniforms.tMask.value = this.dilateTarget.texture;
     this.rowMaterial.uniforms.invert.value = 1;
     this.quad.material = this.rowMaterial;
     renderer.setRenderTarget(this.finalTarget);
     this.quad.render(renderer);
 
-    // 5. erode by the margin, into a stroke, onto the canvas
+    // erode by the margin, into a stroke, onto the canvas
     const stroke = this.strokeMaterial.uniforms;
     stroke.radius.value = radius;
     stroke.erode.value = bridge;

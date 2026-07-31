@@ -1,0 +1,248 @@
+/**
+ * Turning the line mask into paths.
+ *
+ * The mask is already what a vector tracer would want: a one-pixel skeleton,
+ * not a filled shape. So this walks the skeleton directly and emits centrelines,
+ * rather than tracing region boundaries the way an image tracer would — that
+ * would give the *outline* of every stroke, two paths per line, and no stroke
+ * width to edit afterwards.
+ *
+ * The result is a set of polylines, thinned by Douglas–Peucker and written out
+ * as quadratic segments through the midpoints, which turns a staircase of
+ * pixels back into something that reads as a drawn curve.
+ */
+
+// orthogonal first: taking diagonals only when there is no straight step keeps
+// the chains from zig-zagging across pixel corners
+const NEIGHBOURS = [
+  [1, 0],
+  [0, 1],
+  [-1, 0],
+  [0, -1],
+  [1, 1],
+  [1, -1],
+  [-1, 1],
+  [-1, -1],
+];
+
+/**
+ * Steps over a short break, but only towards where the chain was already
+ * heading. A gap along a line lies ahead of it; the space between two parallel
+ * lines lies to the side, and never gets crossed.
+ */
+function jump(x, y, dirX, dirY, marked, visited, width, height, reach) {
+  let best = null;
+  let bestScore = -1;
+
+  for (let dy = -reach; dy <= reach; dy++) {
+    for (let dx = -reach; dx <= reach; dx++) {
+      const lengthSq = dx * dx + dy * dy;
+      if (lengthSq <= 2 || lengthSq > reach * reach) continue;
+
+      const nx = x + dx;
+      const ny = y + dy;
+      if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+      const i = ny * width + nx;
+      if (!marked[i] || visited[i]) continue;
+
+      const length = Math.sqrt(lengthSq);
+      const ahead = (dx * dirX + dy * dirY) / length;
+      if (ahead < 0.7) continue;
+
+      const score = ahead / length;
+      if (score > bestScore) {
+        bestScore = score;
+        best = [nx, ny];
+      }
+    }
+  }
+  return best;
+}
+
+function walk(startX, startY, marked, visited, width, height, reach) {
+  const points = [];
+  let x = startX;
+  let y = startY;
+  let dirX = 0;
+  let dirY = 0;
+
+  for (;;) {
+    points.push([x, y]);
+    visited[y * width + x] = 1;
+
+    let next = null;
+    for (const [dx, dy] of NEIGHBOURS) {
+      const nx = x + dx;
+      const ny = y + dy;
+      if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+      const i = ny * width + nx;
+      if (marked[i] && !visited[i]) {
+        next = [nx, ny];
+        break;
+      }
+    }
+
+    if (!next && (dirX || dirY)) {
+      next = jump(x, y, dirX, dirY, marked, visited, width, height, reach);
+    }
+    if (!next) break;
+
+    dirX = next[0] - x;
+    dirY = next[1] - y;
+    const length = Math.hypot(dirX, dirY) || 1;
+    dirX /= length;
+    dirY /= length;
+    x = next[0];
+    y = next[1];
+  }
+
+  return points;
+}
+
+function degree(x, y, marked, width, height) {
+  let count = 0;
+  for (const [dx, dy] of NEIGHBOURS) {
+    const nx = x + dx;
+    const ny = y + dy;
+    if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+    if (marked[ny * width + nx]) count++;
+  }
+  return count;
+}
+
+/** Douglas–Peucker, iterative so a long chain cannot blow the stack. */
+function simplify(points, tolerance) {
+  if (points.length < 3) return points;
+
+  const keep = new Uint8Array(points.length);
+  keep[0] = 1;
+  keep[points.length - 1] = 1;
+
+  const stack = [[0, points.length - 1]];
+  while (stack.length) {
+    const [first, last] = stack.pop();
+    if (last <= first + 1) continue;
+
+    const [x1, y1] = points[first];
+    const [x2, y2] = points[last];
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const lengthSq = dx * dx + dy * dy;
+
+    let worst = 0;
+    let worstIndex = -1;
+    for (let i = first + 1; i < last; i++) {
+      const [px, py] = points[i];
+      let distanceSq;
+      if (lengthSq === 0) {
+        distanceSq = (px - x1) ** 2 + (py - y1) ** 2;
+      } else {
+        const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lengthSq));
+        distanceSq = (px - (x1 + t * dx)) ** 2 + (py - (y1 + t * dy)) ** 2;
+      }
+      if (distanceSq > worst) {
+        worst = distanceSq;
+        worstIndex = i;
+      }
+    }
+
+    if (worst > tolerance * tolerance && worstIndex > 0) {
+      keep[worstIndex] = 1;
+      stack.push([first, worstIndex], [worstIndex, last]);
+    }
+  }
+
+  const out = [];
+  for (let i = 0; i < points.length; i++) if (keep[i]) out.push(points[i]);
+  return out;
+}
+
+/**
+ * @param {Uint8Array} pixels RGBA, red channel above 127 meaning "line here"
+ * @returns {number[][][]} polylines in pixel coordinates
+ */
+export function traceMask(
+  pixels,
+  width,
+  height,
+  { minPoints = 3, minLength = 5, tolerance = 0.6, reach = 4 } = {}
+) {
+  const marked = new Uint8Array(width * height);
+  for (let i = 0; i < width * height; i++) marked[i] = pixels[i * 4] > 127 ? 1 : 0;
+
+  const visited = new Uint8Array(width * height);
+  const paths = [];
+
+  const collect = (x, y) => {
+    const points = walk(x, y, marked, visited, width, height, reach);
+    if (points.length < minPoints) return;
+
+    // a handful of pixels is a speck, not a line, and it would export as a dot
+    let length = 0;
+    for (let i = 1; i < points.length; i++) {
+      length += Math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]);
+    }
+    if (length < minLength) return;
+
+    paths.push(simplify(points, tolerance));
+  };
+
+  // open runs first, started from their ends, so a line is one path rather than
+  // two halves meeting wherever the scan happened to reach it
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x;
+      if (!marked[i] || visited[i]) continue;
+      if (degree(x, y, marked, width, height) === 1) collect(x, y);
+    }
+  }
+
+  // then whatever is left, which is closed loops and junction leftovers
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x;
+      if (marked[i] && !visited[i]) collect(x, y);
+    }
+  }
+
+  return paths;
+}
+
+/**
+ * Quadratic segments through the midpoints of the polyline: each vertex becomes
+ * a control point and each midpoint an anchor, which smooths the pixel
+ * staircase without pulling the curve away from the points it was traced from.
+ */
+function pathData(points, scale, precision = 2) {
+  const f = (v) => +(v / scale).toFixed(precision);
+  if (points.length === 2) {
+    return `M${f(points[0][0])} ${f(points[0][1])}L${f(points[1][0])} ${f(points[1][1])}`;
+  }
+
+  let d = `M${f(points[0][0])} ${f(points[0][1])}`;
+  for (let i = 1; i < points.length - 1; i++) {
+    const [cx, cy] = points[i];
+    const [nx, ny] = points[i + 1];
+    d += `Q${f(cx)} ${f(cy)} ${f((cx + nx) / 2)} ${f((cy + ny) / 2)}`;
+  }
+  const last = points[points.length - 1];
+  d += `L${f(last[0])} ${f(last[1])}`;
+  return d;
+}
+
+export function buildSVG(paths, { width, height, scale, stroke, strokeWidth, background }) {
+  const body = paths
+    .map((points) => `<path d="${pathData(points, scale)}"/>`)
+    .join("\n    ");
+
+  const backdrop = background
+    ? `\n  <rect width="${width}" height="${height}" fill="${background}"/>`
+    : "";
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">${backdrop}
+  <g fill="none" stroke="${stroke}" stroke-width="${strokeWidth}" stroke-linecap="round" stroke-linejoin="round">
+    ${body}
+  </g>
+</svg>
+`;
+}
