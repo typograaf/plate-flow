@@ -55,6 +55,7 @@ the damping ratio, from a dead-stop settle to a loose overshoot.
 | `width` | line thickness, in pixels of the render |
 | `edges` | silhouette sensitivity — where a surface ends |
 | `creases` | crease sensitivity — where a surface folds |
+| `min length` | drops anything too short to be a line, which is also what stops the flicker |
 | `ink` | line colour |
 | `plates` (colour) | plate base colour |
 | `roughness` | surface finish, from near-mirror to fully matte |
@@ -169,6 +170,18 @@ thresholds are ever retuned:
   field is read back bilinearly, which is the one thing that downsamples
   gracefully. An export skips it, since its buffer is already oversampled.
 
+**Stability.** Near-tangent surfaces sit right at the detector's threshold, and
+while anything moves they cross it back and forth — specks that blink in and
+out. Two things settle it. The idle drift stops while lines are on, so they are
+found in a still scene. And `min length` drops anything too short to be a line,
+which is what those marginal detections always are. Measuring the length of a
+component properly would mean labelling connected components, which is not cheap
+on a GPU, but how much mask lies *near* a pixel says nearly the same thing: a
+long line crossing a window fills a diameter of it, a fragment only contributes
+its own length. Two separable passes, then a threshold — normalised by the local
+thickness, since smoothing and hysteresis leave the mask two or three pixels
+wide and a raw count would measure that as much as length.
+
 Lines export like anything else, and `lines only` with `alpha` gives line art on
 a transparent background, antialiased by the oversample.
 
@@ -190,7 +203,11 @@ the side, so that one never gets crossed. Runs too short to be a line are
 dropped rather than exported as dots.
 
 None of the shading matters here, so `engine` is ignored and there is nothing to
-accumulate: it is one frame and a walk over the mask.
+accumulate: it is one frame and a walk over the mask. `min length` applies here
+too, in both places — the mask filter removes short components before the walk,
+and the walk drops any run still too short to be worth a path. At high
+sensitivities that takes the same view from 471 paths to 275 with the file size
+unchanged, which is short fragments going and long lines staying.
 
 ## Settings
 

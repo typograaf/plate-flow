@@ -32,6 +32,7 @@ import { FullScreenQuad } from "three/examples/jsm/postprocessing/Pass.js";
  */
 
 const MAX_RADIUS = 12; // in pixels; the shader loops are bounded at compile time
+const MAX_SUM = 16;
 const NO_EDGE = 4096; // stands in for infinity, and survives a half-float target
 
 export class LinePass {
@@ -59,6 +60,8 @@ export class LinePass {
       });
     this.strengthTarget = buffer(THREE.NearestFilter);
     this.maskTarget = buffer(THREE.NearestFilter);
+    this.sumTarget = buffer(THREE.NearestFilter);
+    this.filteredTarget = buffer(THREE.NearestFilter);
     // the last pass reads this at a lower resolution than it was written, and a
     // distance field is the one thing that survives that gracefully
     this.distTarget = buffer(THREE.NearestFilter);
@@ -210,7 +213,108 @@ export class LinePass {
       `,
     });
 
-    /* 3. least squared distance to a marked pixel, along the row */
+    /*
+     * 3. drop anything too short to be a line.
+     *
+     * A proper answer would label connected components and measure them, which
+     * is not cheap on a GPU. But how much mask there is *near* a pixel says
+     * nearly the same thing: a long line crossing a window fills a whole
+     * diameter of it, while a fragment only ever contributes its own length. So
+     * the mask is summed over a window and thresholded, in two separable
+     * passes.
+     *
+     * This is what stops the flicker. Near-tangent surfaces sit right at the
+     * detector's threshold, and while anything moves they cross it back and
+     * forth, appearing as specks that blink in and out. Being marginal, they
+     * are also short — so a length floor removes them, and what is left is
+     * only ever the lines that were solidly there.
+     */
+    this.sumMaterial = new THREE.ShaderMaterial({
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+      uniforms: {
+        tMask: { value: this.maskTarget.texture },
+        texel: { value: new THREE.Vector2() },
+        radius: { value: 1 },
+        vertical: { value: 0 },
+      },
+      vertexShader: screenVertex,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D tMask;
+        uniform vec2 texel;
+        uniform float radius;
+        uniform float vertical;
+        varying vec2 vUv;
+
+        void main() {
+          float total = 0.0;
+          for (int i = -${MAX_SUM}; i <= ${MAX_SUM}; i++) {
+            float fi = float(i);
+            if (abs(fi) > radius) continue;
+            vec2 offset = vertical > 0.5
+              ? vec2(0.0, fi * texel.y)
+              : vec2(fi * texel.x, 0.0);
+            total += texture2D(tMask, vUv + offset).r;
+          }
+          gl_FragColor = vec4(total, 0.0, 0.0, 1.0);
+        }
+      `,
+    });
+
+    this.filterMaterial = new THREE.ShaderMaterial({
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+      uniforms: {
+        tMask: { value: this.maskTarget.texture },
+        tSum: { value: this.sumTarget.texture },
+        texel: { value: new THREE.Vector2() },
+        radius: { value: 1 },
+      },
+      vertexShader: screenVertex,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D tMask;
+        uniform sampler2D tSum;
+        uniform vec2 texel;
+        uniform float radius;
+        varying vec2 vUv;
+
+        void main() {
+          if (texture2D(tMask, vUv).r < 0.5) {
+            gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+            return;
+          }
+
+          float total = 0.0;
+          for (int i = -${MAX_SUM}; i <= ${MAX_SUM}; i++) {
+            float fi = float(i);
+            if (abs(fi) > radius) continue;
+            total += texture2D(tSum, vUv + vec2(0.0, fi * texel.y)).r;
+          }
+
+          /*
+           * The mask is not one pixel wide — smoothing and hysteresis leave it
+           * two or three — so a raw count of marked pixels measures thickness
+           * as much as length. Estimating the local thickness and asking for a
+           * proportion of what a full-length line of that thickness would give
+           * cancels it out, and leaves a test that is about length alone.
+           */
+          float local = 0.0;
+          for (int y = -2; y <= 2; y++) {
+            for (int x = -2; x <= 2; x++) {
+              local += texture2D(tMask, vUv + vec2(float(x) * texel.x, float(y) * texel.y)).r;
+            }
+          }
+          float thickness = max(local / 5.0, 0.5);
+          float expected = (2.0 * radius + 1.0) * thickness;
+
+          gl_FragColor = vec4(total >= 0.8 * expected ? 1.0 : 0.0, 0.0, 0.0, 1.0);
+        }
+      `,
+    });
+
+    /* 4. least squared distance to a marked pixel, along the row */
     this.rowMaterial = new THREE.ShaderMaterial({
       depthTest: false,
       depthWrite: false,
@@ -365,10 +469,10 @@ export class LinePass {
   readMask(renderer, scene, camera, options) {
     this.buildMask(renderer, scene, camera, options);
 
-    const width = this.maskTarget.width;
-    const height = this.maskTarget.height;
+    const width = this.filteredTarget.width;
+    const height = this.filteredTarget.height;
     this.readTarget.setSize(width, height);
-    this.copyMaterial.uniforms.tMap.value = this.maskTarget.texture;
+    this.copyMaterial.uniforms.tMap.value = this.filteredTarget.texture;
     this.quad.material = this.copyMaterial;
     renderer.setRenderTarget(this.readTarget);
     this.quad.render(renderer);
@@ -400,12 +504,16 @@ export class LinePass {
     this.normalTarget.setSize(w, h);
     this.strengthTarget.setSize(w, h);
     this.maskTarget.setSize(w, h);
+    this.sumTarget.setSize(w, h);
+    this.filteredTarget.setSize(w, h);
     this.distTarget.setSize(w, h);
     this.dilateTarget.setSize(w, h);
     this.finalTarget.setSize(w, h);
     const texel = new THREE.Vector2(1 / w, 1 / h);
     this.edgeMaterial.uniforms.texel.value.copy(texel);
     this.maskMaterial.uniforms.texel.value.copy(texel);
+    this.sumMaterial.uniforms.texel.value.copy(texel);
+    this.filterMaterial.uniforms.texel.value.copy(texel);
     this.rowMaterial.uniforms.texel.value.copy(texel);
     this.columnMaskMaterial.uniforms.texel.value.copy(texel);
     this.strokeMaterial.uniforms.texel.value.copy(texel);
@@ -417,7 +525,7 @@ export class LinePass {
    * thresholded mask. Shared, because tracing to paths wants to stop here.
    */
   buildMask(renderer, scene, camera, options) {
-    const { depth, normal } = options;
+    const { depth, normal, minLength = 0 } = options;
 
     const background = scene.background;
     scene.background = null;
@@ -442,6 +550,26 @@ export class LinePass {
     this.quad.material = this.maskMaterial;
     renderer.setRenderTarget(this.maskTarget);
     this.quad.render(renderer);
+
+    const reach = Math.min(Math.max(Math.ceil((minLength * this.scale) / 2), 1), MAX_SUM);
+    if (minLength > 0.5) {
+      this.sumMaterial.uniforms.radius.value = reach;
+      this.sumMaterial.uniforms.vertical.value = 0;
+      this.quad.material = this.sumMaterial;
+      renderer.setRenderTarget(this.sumTarget);
+      this.quad.render(renderer);
+
+      this.filterMaterial.uniforms.radius.value = reach;
+      this.quad.material = this.filterMaterial;
+      renderer.setRenderTarget(this.filteredTarget);
+      this.quad.render(renderer);
+    } else {
+      // nothing to drop: copy the mask straight through
+      this.copyMaterial.uniforms.tMap.value = this.maskTarget.texture;
+      this.quad.material = this.copyMaterial;
+      renderer.setRenderTarget(this.filteredTarget);
+      this.quad.render(renderer);
+    }
   }
 
   /**
@@ -469,7 +597,7 @@ export class LinePass {
     const radius = Math.min(Math.ceil(grow + 1), MAX_RADIUS);
 
     // grow the mask by the stroke width plus the bridging margin
-    this.rowMaterial.uniforms.tMask.value = this.maskTarget.texture;
+    this.rowMaterial.uniforms.tMask.value = this.filteredTarget.texture;
     this.rowMaterial.uniforms.radius.value = radius;
     this.rowMaterial.uniforms.invert.value = 0;
     this.quad.material = this.rowMaterial;

@@ -61,6 +61,7 @@ const params = {
   lineWidth: 1,
   edges: 0.5,
   creases: 0.6,
+  minLine: 14,
   ink: "#141a1e",
   trace: 1,
   color: "#f2f0ec",
@@ -253,6 +254,7 @@ function drawLines() {
     // an oversampled export renders more pixels per output pixel, so the
     // stroke has to grow with it or it comes out proportionally finer
     width: params.lineWidth * exportOversample,
+    minLength: params.minLine * exportOversample,
     depth: params.edges,
     normal: params.creases,
     lineColor: params.ink,
@@ -702,6 +704,7 @@ const NUMERIC_KEYS = [
   "lineWidth",
   "edges",
   "creases",
+  "minLine",
   "trace",
 ];
 const STORE_KEY = "plate-flow:settings";
@@ -904,6 +907,7 @@ linesSelect.addEventListener("change", () => {
 bindSlider("lineWidth", "lineWidth", f2, () => markChanged(false));
 bindSlider("edges", "edges", f2, () => markChanged(false));
 bindSlider("creases", "creases", f2, () => markChanged(false));
+bindSlider("minLine", "minLine", (v) => `${Math.round(v)}px`, () => markChanged(false));
 
 const formatSelect = document.getElementById("format");
 const syncFormat = () => {
@@ -1252,11 +1256,13 @@ function exportSVG() {
   // give the status a frame to paint before the walk blocks the main thread
   requestAnimationFrame(() => {
     try {
+      const traced = params.minLine * (traceW / outW);
       const mask = linePass.readMask(renderer, scene, camera, {
         depth: params.edges,
         normal: params.creases,
+        minLength: traced,
       });
-      const paths = traceMask(mask.pixels, mask.width, mask.height);
+      const paths = traceMask(mask.pixels, mask.width, mask.height, { minLength: traced });
       const svg = buildSVG(paths, {
         width: outW,
         height: outH,
@@ -1371,7 +1377,9 @@ function animate() {
   // the tracer to have anything static to converge on.
   if (mode === "live") {
     for (let i = 0; i < params.count; i++) {
-      const float = Math.sin(time * 0.5 + i * 0.55) * 0.07;
+      // the drift is what keeps a marginal edge crossing the detector's
+      // threshold, so lines get a still scene to be found in
+      const float = params.lines >= 0.5 ? 0 : Math.sin(time * 0.5 + i * 0.55) * 0.07;
       const h = lift[i];
       const mesh = plates[i];
       if (!mesh) break;
