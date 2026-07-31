@@ -108,6 +108,14 @@ Three things that cost time and are easy to trip over again:
   roughness and sheen instead.
 - `InstancedMesh` is not expanded by the BVH builder, so the plates are
   separate meshes. At this count the draw calls cost nothing.
+- The BVH builder spawns a worker with `new Worker(new URL(...))` from inside
+  `three-mesh-bvh`. Vite's dependency pre-bundling rewrites those files into
+  `.vite/deps`, where that URL no longer resolves, so the worker fails to
+  construct — **in dev only**, which is where it is least likely to be caught.
+  `vite.config.js` excludes the package from pre-bundling. On top of that the
+  worker is proved once at startup against a throwaway box: if it does not
+  answer, builds fall back to the main thread, because `setSceneAsync` requires
+  a worker and a broken one leaves the promise unsettled forever.
 
 Picking does not
 raycast triangles: a plate projects to an ellipse on screen, and the cursor is

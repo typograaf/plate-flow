@@ -123,7 +123,40 @@ composer.addPass(new OutputPass());
  * hand-off is a sharpening rather than a cut.
  */
 const pathTracer = new WebGLPathTracer(renderer);
-pathTracer.setBVHWorker(new ParallelMeshBVHWorker());
+
+/*
+ * The BVH builder runs in a worker, which is a `new Worker(new URL(...))` deep
+ * inside a dependency — the kind of thing a bundler or dev server can quietly
+ * get wrong. When it does, the build promise never settles and the tool sits on
+ * "preparing path trace" forever with nothing to show for it. So the worker is
+ * proved once, on a throwaway box, before anything depends on it; if it does
+ * not answer, builds happen on the main thread instead.
+ */
+const workerProbe = (async () => {
+  let worker;
+  try {
+    worker = new ParallelMeshBVHWorker();
+  } catch (error) {
+    console.warn("Plate Flow: BVH worker unavailable, building on the main thread", error);
+    return false;
+  }
+
+  const probe = new THREE.BoxGeometry();
+  try {
+    await Promise.race([
+      worker.generate(probe, { maxLeafTris: 1 }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("no response")), 4000)),
+    ]);
+    pathTracer.setBVHWorker(worker);
+    return true;
+  } catch (error) {
+    console.warn("Plate Flow: BVH worker did not answer, building on the main thread", error);
+    worker.dispose();
+    return false;
+  } finally {
+    probe.dispose();
+  }
+})();
 pathTracer.filterGlossyFactor = 0.5;
 // on a 2x display a full-resolution sample is four times the work, which is
 // long enough per frame to feel like a stall — trade a little sharpness back
@@ -797,7 +830,11 @@ async function startTracing() {
   building = true;
   try {
     if (geoDirty || !tracerReady) {
-      await pathTracer.setSceneAsync(scene, camera);
+      if (await workerProbe) {
+        await pathTracer.setSceneAsync(scene, camera);
+      } else {
+        pathTracer.setScene(scene, camera);
+      }
       tracerReady = true;
     }
   } catch (error) {
