@@ -30,6 +30,7 @@ const UP = new THREE.Vector3(0, 1, 0);
 const params = {
   morph: 1, // 0 a stack of paper, 1 a stack of plates, between them the change
   seconds: 3.2, // how long the change takes to play
+  ease: 0.7, // 0 a constant rate of change, 1 slow at both ends
   curl: 0.5,
   twist: 0,
   count: 20,
@@ -394,27 +395,30 @@ function refreshPaper() {
  * first half, plates the second, so the sequence empties to nothing in the
  * middle and fills again — x to 0, then 0 to x.
  *
- * Each object takes a slice of its half rather than the whole of it, and eases
- * through that slice. Without the stagger a count is an integer and the change
- * is twenty pops; with it, one object is always mid-way and the stack reads as
- * emptying rather than as counting down. Sheets go from the far end back, plates
- * arrive from the near end, so both meet at the same place in the middle.
+ * Objects arrive whole and leave whole. So the change is exactly a count of
+ * them running down and back up, and the only thing there is to shape is how
+ * that count travels: `ease` bends it from a constant rate to a hard S, slow at
+ * both ends and quick through the middle.
+ *
+ * Both stacks keep their last slots rather than their first, so the sheets
+ * empty towards the far end and the plates fill back out from it — the pivot of
+ * the whole change. The near end is the one the panel covers at the default
+ * framing, which is the wrong place for it to happen.
  */
-const SLICE = 0.55; // how much of its half one object takes to arrive or leave
-
-function slice(u, i, count) {
-  const last = Math.max(count - 1, 1);
-  const start = (i / last) * (1 - SLICE);
-  return THREE.MathUtils.smoothstep(u, start, start + SLICE);
+function eased(u) {
+  const s = u * u * u * (u * (u * 6 - 15) + 10); // smootherstep
+  return THREE.MathUtils.lerp(u, s, params.ease);
 }
 
-/** How much of the object in slot `i` is there: 0 gone, 1 whole. */
-function presence(name, i) {
-  if (name === "paper") {
-    const u = THREE.MathUtils.clamp(params.morph * 2, 0, 1);
-    return 1 - slice(u, params.count - 1 - i, params.count);
-  }
-  return slice(THREE.MathUtils.clamp(params.morph * 2 - 1, 0, 1), i, params.count);
+/* How many of each stack stand in the sequence, kept for the frame: the loop
+   sets what is visible from it, and picking has to agree with what it sees. */
+const standing = { paper: 0, plate: 0 };
+
+function measureStacks() {
+  const sheets = eased(THREE.MathUtils.clamp(params.morph * 2, 0, 1));
+  const plates = eased(THREE.MathUtils.clamp(params.morph * 2 - 1, 0, 1));
+  standing.paper = params.count * (1 - sheets);
+  standing.plate = params.count * plates;
 }
 
 let fitted = 1; // camera distance that frames the current layout at zoom 1
@@ -651,9 +655,9 @@ function pickPlate() {
   let bestDepth = Infinity;
 
   for (let i = 0; i < params.count; i++) {
-    // a slot part-way through the change is a shrunken object, and one at the
-    // empty middle holds nothing at all: neither is something to grab
-    if (presence("paper", i) + presence("plate", i) < 0.35) continue;
+    // an empty slot is not something to grab
+    const held = params.count - Math.max(standing.paper, standing.plate);
+    if (i < held) continue;
 
     pickCenter.copy(livePos[i]).project(camera);
     if (pickCenter.z > 1) continue; // behind the camera
@@ -736,6 +740,7 @@ document.getElementById("panelToggle").addEventListener("click", () => {
 const NUMERIC_KEYS = [
   "morph",
   "seconds",
+  "ease",
   "curl",
   "twist",
   "count",
@@ -989,6 +994,12 @@ bindSlider(
   "seconds",
   (v) => `${v.toFixed(1)}s`,
   () => {}
+);
+bindSlider(
+  "ease",
+  "ease",
+  (v) => (v <= 0 ? "even" : v >= 1 ? "smooth" : v.toFixed(2)),
+  () => markChanged()
 );
 
 const shapeSelect = document.getElementById("shape");
@@ -1529,6 +1540,7 @@ function animate() {
     markChanged();
   }
 
+  measureStacks();
   hovered = dragIndex >= 0 ? dragIndex : pickPlate();
   if (dragIndex < 0) canvas.style.cursor = hovered >= 0 ? "grab" : "";
 
@@ -1563,20 +1575,15 @@ function animate() {
         const mesh = stack.meshes[i];
         if (!mesh) break;
 
-        /* An object arrives by growing into its slot and sinking away out of
-           it. Scale alone would have it appear from a point in mid-air; the
-           drop gives the eye a direction, and the two together are what carry
-           one stack out and the other in without a cut anywhere. */
-        const there = presence(stack.name, i);
-        mesh.visible = there > 0.004;
+        // an object is either standing in its slot or it is not there
+        mesh.visible = i >= params.count - standing[stack.name];
         if (!mesh.visible) continue;
 
-        mesh.position.copy(livePos[i]).addScaledVector(UP, -(1 - there) * sequence.extent * 0.4);
+        mesh.position.copy(livePos[i]);
         mesh.quaternion.copy(restQuat[i]).multiply(tmpQuat);
         // paper carries its thickness in the geometry, so scaling Y here would
         // only flatten its curl
-        const y = stack.name === "paper" ? s : s * params.thick;
-        mesh.scale.set(s * there, y * there, s * there);
+        mesh.scale.set(s, stack.name === "paper" ? s : s * params.thick, s);
       }
     }
   }

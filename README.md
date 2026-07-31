@@ -34,6 +34,7 @@ the damping ratio, from a dead-stop settle to a loose overshoot.
 | `object` | plate, or a sheet of paper in A-series proportion — a shortcut to either end of `change` |
 | `change` | scrubs between the two: 0 a stack of paper, 1 a stack of plates, empty in the middle |
 | `seconds` | how long `play` takes to run the change |
+| `ease` | the shape of the change: 0 an even rate, 1 slow at both ends and quick through the middle |
 | `curl` | how far the sheets bend; paper only |
 | `twist` | progressive spin along the sequence, so the stack fans |
 | `count` | how many in the sequence (8–96) |
@@ -78,26 +79,34 @@ so there are two pools of meshes and two materials, and what varies is how much
 of each is *there*. The tracer and the shadow pass walk only what is visible, so
 the stack that is not there costs nothing beyond the meshes sitting in the graph.
 
-Two things make it continuous rather than a countdown:
+Objects arrive whole and leave whole — they pop, they do not grow. So the change
+*is* a count running down and back up, and the only thing left to shape is how
+that count travels. That is `ease`: it bends the rate from even to a hard S,
+slow at both ends and quick through the middle.
 
-- **Each object takes a slice of its half, not the whole of it.** A count is an
-  integer, so animating one gives twenty pops. Every object instead eases
-  through its own overlapping window — one is always mid-way — and the stack
-  reads as emptying rather than as decrementing. Sheets leave from the far end,
-  plates arrive at the near one, so both meet at the same slot in the middle.
-- **They grow in and sink out.** Scale alone has an object appear from a point
-  in mid-air; the small drop gives the eye a direction to read it by.
+Both stacks keep their **last** slots rather than their first, so the sheets
+empty towards the far end and the plates fill back out from it. That end is the
+pivot of the whole change, and the near one is what the panel covers at the
+default framing — the wrong place for it to happen.
 
 Spacing and the camera fit are taken from **both** objects rather than from
 whichever is currently in the sequence. Deriving them from the current one would
 shift every slot the moment the change crossed the middle, and nothing moving is
 the whole point. Picking still uses the real shape of whichever the sequence is
 mostly made of — an ellipse for a plate, a rectangle for a sheet — and skips
-slots too far through the change to be worth grabbing.
+slots standing empty.
 
-Measured as mean pixel difference between neighbouring steps across the whole
-run, the curve rises and falls smoothly over each half with no spike: the change
-has no frame in it that jumps.
+Measured as the share of frame the objects cover, stepping `change` across the
+paper half in tenths:
+
+| `ease` | coverage, % |
+|---|---|
+| 0 | 11.5 10.6 9.6 8.8 7.8 6.8 5.7 4.6 3.4 2.2 0 |
+| 1 | 11.5 11.2 10.6 9.6 8.3 6.8 4.6 2.8 1.5 0 0 |
+
+Even against S-shaped, which is what the control claims. Stepping finely enough
+to resolve single objects, coverage moves in jumps of about 0.35% with nothing
+in between them — discrete arrivals, no fade.
 
 ## Export
 
