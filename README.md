@@ -195,8 +195,27 @@ the stroke width a property of the path — editable afterwards, and round-cappe
 by SVG itself. Handing the drawn stroke to an image tracer instead would return
 the *outline* of every line, two filled paths each, with no width to change.
 
-Chains are thinned by Douglas–Peucker and written as quadratic segments through
-the midpoints, so a staircase of pixels comes back as a curve. The walker steps
+The vector path does more to the mask than the drawn one does, because a curve
+needs things a pixel does not:
+
+- **Thinning, by Zhang–Suen.** The mask is two or three pixels wide, and walking
+  a band that wide gives several parallel chains per line — the drawing comes
+  out furry. Suppressing non-maxima across the ridge is the obvious fix and the
+  wrong one: it is a per-pixel test with no way to promise the result stays
+  joined up, and on a diagonal ridge it removes alternate pixels and draws a
+  dashed line. Zhang–Suen only removes a pixel when doing so cannot disconnect
+  its neighbourhood.
+- **Junctions found by crossing number, not neighbour count.** On an
+  eight-connected skeleton a line stepping diagonally has three neighbours at
+  every step of its staircase, so counting neighbours calls every step a
+  junction. Counting separate runs of neighbours gives one for an end, two along
+  a line, three at a real junction.
+- **A moving average before simplifying.** Thinning steps between whole pixels,
+  so a smooth arc arrives as a staircase with a pixel of jitter on it, and
+  Douglas–Peucker keeps that jitter as genuine detail.
+
+Chains are then thinned by Douglas–Peucker and written as quadratic segments
+through the midpoints, so a staircase of pixels comes back as a curve. The walker steps
 over short breaks, but only towards where the chain was already heading — a gap
 along a line lies ahead of it, and the space between two parallel lines lies to
 the side, so that one never gets crossed. Runs too short to be a line are
