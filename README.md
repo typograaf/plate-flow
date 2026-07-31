@@ -118,6 +118,19 @@ screen space rather than from the geometry is what makes silhouettes come out
 view-dependent and correct — the outline of a curled sheet is not an edge that
 exists anywhere in its mesh.
 
+The detector answers with a *strength*, not a stroke, and drawing that directly
+gives lines that fade in and out and taper away wherever the signal weakens. So
+it is thresholded to a hard one-pixel mask, and the mask is then grown by a
+fixed radius. Growing a mask by a disc is what makes every stroke the same
+width regardless of how strong its edge was, and it rounds the ends and corners
+for nothing — the end of a dilated line *is* a half-disc.
+
+The growth is a Euclidean distance transform, which is separable: the least
+dx² + dy² over a square window is the least dy² added to the least dx² of each
+row. Two cheap one-dimensional passes rather than a quadratic one, and exact
+rather than an approximation to a disc. `width` is in pixels and is scaled by
+the export oversample, so a stroke keeps its weight in the saved image.
+
 Two things the first version got wrong, both worth keeping in mind if the
 thresholds are ever retuned:
 

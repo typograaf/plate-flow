@@ -248,7 +248,9 @@ function drawLines() {
   linePass.render(renderer, scene, camera, {
     onlyLines: Math.round(params.lines) === 1,
     transparent: exporting && params.alpha >= 0.5,
-    thickness: params.lineWidth,
+    // an oversampled export renders more pixels per output pixel, so the
+    // stroke has to grow with it or it comes out proportionally finer
+    width: params.lineWidth * exportOversample,
     depth: params.edges,
     normal: params.creases,
     lineColor: params.ink,
@@ -1035,6 +1037,7 @@ let exportRestore = null;
 let exportLabel = "";
 let exportOutput = null;
 let exportPhase = "idle";
+let exportOversample = 1;
 
 const exportButton = document.getElementById("exportImage");
 
@@ -1071,6 +1074,7 @@ async function beginExport() {
   const w = outW * over;
   const h = outH * over;
   exportOutput = { width: outW, height: outH };
+  exportOversample = over;
 
   exportRestore = { pixelRatio: renderer.getPixelRatio(), renderScale: pathTracer.renderScale };
   exporting = true;
@@ -1162,6 +1166,7 @@ function finishExport(save) {
 
   exporting = false;
   exportPhase = "idle";
+  exportOversample = 1;
   exportCancel = false;
   if (scene.background !== backdrop) {
     scene.background = backdrop;

@@ -17,14 +17,30 @@ import { FullScreenQuad } from "three/examples/jsm/postprocessing/Pass.js";
  * Doing it in screen space rather than from the geometry means silhouettes come
  * out view-dependent and correct, which is the whole point: the outline of a
  * curved sheet is not an edge that exists in its mesh.
+ *
+ * The detector answers with a strength, not a stroke, and drawing that directly
+ * gives lines that fade in and out and taper away wherever the signal weakens.
+ * So it is thresholded to a hard one-pixel mask, and the mask is then grown by
+ * a fixed radius. Growing a mask by a disc is what makes every stroke the same
+ * width regardless of how strong its edge was, and it rounds the ends and the
+ * corners for nothing, because the end of a dilated line is a half-disc.
+ *
+ * The growth is a Euclidean distance transform, which is separable: the least
+ * dx² + dy² over a square window is the least dy² added to the least dx² of
+ * each row. So it costs two cheap one-dimensional passes rather than a
+ * quadratic one, and is exact rather than an approximation to a disc.
  */
+
+const MAX_RADIUS = 8; // in pixels; the shader loops are bounded at compile time
+const NO_EDGE = 4096; // stands in for infinity, and survives a half-float target
+
 export class LinePass {
   constructor() {
     this.normalMaterial = new THREE.MeshNormalMaterial();
 
     const depthTexture = new THREE.DepthTexture(1, 1);
     depthTexture.type = THREE.UnsignedIntType;
-    this.target = new THREE.WebGLRenderTarget(1, 1, {
+    this.normalTarget = new THREE.WebGLRenderTarget(1, 1, {
       depthTexture,
       depthBuffer: true,
       stencilBuffer: false,
@@ -32,32 +48,40 @@ export class LinePass {
       magFilter: THREE.NearestFilter,
     });
 
-    this.material = new THREE.ShaderMaterial({
-      transparent: true,
+    const buffer = () =>
+      new THREE.WebGLRenderTarget(1, 1, {
+        depthBuffer: false,
+        stencilBuffer: false,
+        type: THREE.HalfFloatType,
+        minFilter: THREE.NearestFilter,
+        magFilter: THREE.NearestFilter,
+      });
+    this.maskTarget = buffer();
+    this.distTarget = buffer();
+
+    const screenVertex = /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `;
+
+    /* 1. find the edges, and answer yes or no rather than how much */
+    this.edgeMaterial = new THREE.ShaderMaterial({
       depthTest: false,
       depthWrite: false,
       toneMapped: false,
       uniforms: {
-        tNormal: { value: this.target.texture },
+        tNormal: { value: this.normalTarget.texture },
         tDepth: { value: depthTexture },
         texel: { value: new THREE.Vector2() },
         cameraNear: { value: 0.5 },
         cameraFar: { value: 400 },
-        thickness: { value: 1 },
-        depthSensitivity: { value: 1 },
-        normalSensitivity: { value: 1 },
-        lineColor: { value: new THREE.Color(0x11161a) },
-        bgColor: { value: new THREE.Color(0xffffff) },
-        drawBackground: { value: 0 },
-        transparentBackground: { value: 0 },
+        depthSensitivity: { value: 0.5 },
+        normalSensitivity: { value: 0.6 },
       },
-      vertexShader: /* glsl */ `
-        varying vec2 vUv;
-        void main() {
-          vUv = uv;
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-        }
-      `,
+      vertexShader: screenVertex,
       fragmentShader: /* glsl */ `
         #include <packing>
 
@@ -66,13 +90,8 @@ export class LinePass {
         uniform vec2 texel;
         uniform float cameraNear;
         uniform float cameraFar;
-        uniform float thickness;
         uniform float depthSensitivity;
         uniform float normalSensitivity;
-        uniform vec3 lineColor;
-        uniform vec3 bgColor;
-        uniform float drawBackground;
-        uniform float transparentBackground;
 
         varying vec2 vUv;
 
@@ -83,7 +102,7 @@ export class LinePass {
         }
 
         void main() {
-          vec2 o = texel * thickness;
+          vec2 o = texel;
 
           float dc = viewDepth(vUv);
           float d1 = viewDepth(vUv + vec2(o.x, 0.0));
@@ -96,8 +115,8 @@ export class LinePass {
           /*
            * Both tests need a knee, not a slope. An edge is a discontinuity;
            * a smoothly curved surface has a depth gradient and a turning normal
-           * at every pixel, and answering those in proportion paints the whole
-           * object grey instead of drawing its edges.
+           * at every pixel, and answering those in proportion marks the whole
+           * object rather than its edges.
            *
            * The depth threshold also has to open up on surfaces seen close to
            * edge-on, where depth changes fast across a pixel for reasons that
@@ -108,7 +127,7 @@ export class LinePass {
           float relative = depthDiff / max(dc, 0.0005);
           float grazing = 1.0 / max(abs(nc.z), 0.12);
           float depthKnee = (0.06 / (1.0 + depthSensitivity * 10.0)) * grazing;
-          float depthEdge = smoothstep(depthKnee, depthKnee * 2.2, relative);
+
           vec3 n1 = texture2D(tNormal, vUv + vec2(o.x, 0.0)).rgb * 2.0 - 1.0;
           vec3 n2 = texture2D(tNormal, vUv - vec2(o.x, 0.0)).rgb * 2.0 - 1.0;
           vec3 n3 = texture2D(tNormal, vUv + vec2(0.0, o.y)).rgb * 2.0 - 1.0;
@@ -118,28 +137,109 @@ export class LinePass {
             (1.0 - dot(nc, n1)) + (1.0 - dot(nc, n2)) +
             (1.0 - dot(nc, n3)) + (1.0 - dot(nc, n4));
           float creaseKnee = 0.5 / (1.0 + normalSensitivity * 8.0);
-          float normalEdge = smoothstep(creaseKnee, creaseKnee * 2.5, normalDiff);
 
-          // nothing was drawn here, so there is no surface to crease — but a
-          // silhouette still has to be drawn just outside the object
           float covered = step(dc, cameraFar * 0.999);
-          float edge = clamp(max(depthEdge, normalEdge * covered), 0.0, 1.0);
+          bool isEdge = relative > depthKnee || (normalDiff > creaseKnee && covered > 0.5);
+
+          gl_FragColor = vec4(isEdge ? 1.0 : 0.0, 0.0, 0.0, 1.0);
+        }
+      `,
+    });
+
+    /* 2. least squared distance to a marked pixel, along the row */
+    this.rowMaterial = new THREE.ShaderMaterial({
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+      uniforms: {
+        tMask: { value: this.maskTarget.texture },
+        texel: { value: new THREE.Vector2() },
+        radius: { value: 1 },
+      },
+      vertexShader: screenVertex,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D tMask;
+        uniform vec2 texel;
+        uniform float radius;
+        varying vec2 vUv;
+
+        void main() {
+          float best = ${NO_EDGE}.0;
+          for (int i = -${MAX_RADIUS}; i <= ${MAX_RADIUS}; i++) {
+            float fi = float(i);
+            if (abs(fi) > radius) continue;
+            if (texture2D(tMask, vUv + vec2(fi * texel.x, 0.0)).r > 0.5) {
+              best = min(best, fi * fi);
+            }
+          }
+          gl_FragColor = vec4(best, 0.0, 0.0, 1.0);
+        }
+      `,
+    });
+
+    /* 3. add the column, turn distance into a stroke, and composite */
+    this.strokeMaterial = new THREE.ShaderMaterial({
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+      uniforms: {
+        tRows: { value: this.distTarget.texture },
+        texel: { value: new THREE.Vector2() },
+        radius: { value: 1 },
+        halfWidth: { value: 0.5 },
+        lineColor: { value: new THREE.Color(0x11161a) },
+        bgColor: { value: new THREE.Color(0xffffff) },
+        drawBackground: { value: 0 },
+        transparentBackground: { value: 0 },
+      },
+      vertexShader: screenVertex,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D tRows;
+        uniform vec2 texel;
+        uniform float radius;
+        uniform float halfWidth;
+        uniform vec3 lineColor;
+        uniform vec3 bgColor;
+        uniform float drawBackground;
+        uniform float transparentBackground;
+
+        varying vec2 vUv;
+
+        void main() {
+          float best = ${NO_EDGE}.0;
+          for (int i = -${MAX_RADIUS}; i <= ${MAX_RADIUS}; i++) {
+            float fi = float(i);
+            if (abs(fi) > radius) continue;
+            float row = texture2D(tRows, vUv + vec2(0.0, fi * texel.y)).r;
+            best = min(best, row + fi * fi);
+          }
+
+          // one pixel of falloff at the edge of the stroke, and no taper along
+          // it: every point within halfWidth of a marked pixel is solid ink
+          float distance = sqrt(best);
+          float coverage = 1.0 - smoothstep(halfWidth - 0.5, halfWidth + 0.5, distance);
 
           if (drawBackground > 0.5 && transparentBackground < 0.5) {
-            gl_FragColor = vec4(mix(bgColor, lineColor, edge), 1.0);
+            gl_FragColor = vec4(mix(bgColor, lineColor, coverage), 1.0);
           } else {
-            gl_FragColor = vec4(lineColor, edge);
+            gl_FragColor = vec4(lineColor, coverage);
           }
         }
       `,
     });
 
-    this.quad = new FullScreenQuad(this.material);
+    this.quad = new FullScreenQuad(this.edgeMaterial);
   }
 
   setSize(width, height) {
-    this.target.setSize(width, height);
-    this.material.uniforms.texel.value.set(1 / width, 1 / height);
+    this.normalTarget.setSize(width, height);
+    this.maskTarget.setSize(width, height);
+    this.distTarget.setSize(width, height);
+    const texel = new THREE.Vector2(1 / width, 1 / height);
+    this.edgeMaterial.uniforms.texel.value.copy(texel);
+    this.rowMaterial.uniforms.texel.value.copy(texel);
+    this.strokeMaterial.uniforms.texel.value.copy(texel);
   }
 
   /**
@@ -148,37 +248,54 @@ export class LinePass {
    *   otherwise the lines are laid over what is already there.
    */
   render(renderer, scene, camera, options) {
-    const { onlyLines, transparent, thickness, depth, normal, lineColor, bgColor } = options;
+    const { onlyLines, transparent, width, depth, normal, lineColor, bgColor } = options;
 
+    // 0. normals and depth
     const background = scene.background;
     scene.background = null;
     scene.overrideMaterial = this.normalMaterial;
 
     const previousTarget = renderer.getRenderTarget();
-    renderer.setRenderTarget(this.target);
+    const autoClear = renderer.autoClear;
+    renderer.setRenderTarget(this.normalTarget);
     renderer.clear(true, true, false);
     renderer.render(scene, camera);
-    renderer.setRenderTarget(previousTarget);
 
     scene.overrideMaterial = null;
     scene.background = background;
 
-    const u = this.material.uniforms;
-    u.cameraNear.value = camera.near;
-    u.cameraFar.value = camera.far;
-    u.thickness.value = thickness;
-    u.depthSensitivity.value = depth;
-    u.normalSensitivity.value = normal;
-    u.lineColor.value.set(lineColor);
-    u.bgColor.value.set(bgColor);
-    u.drawBackground.value = onlyLines ? 1 : 0;
-    u.transparentBackground.value = transparent ? 1 : 0;
+    const halfWidth = Math.max(width, 0.1) / 2;
+    const radius = Math.min(Math.ceil(halfWidth + 1), MAX_RADIUS);
 
-    // replacing the frame when it draws its own background, laid over it when not
-    this.material.blending =
+    // 1. edges to a hard mask
+    const edge = this.edgeMaterial.uniforms;
+    edge.cameraNear.value = camera.near;
+    edge.cameraFar.value = camera.far;
+    edge.depthSensitivity.value = depth;
+    edge.normalSensitivity.value = normal;
+    this.quad.material = this.edgeMaterial;
+    renderer.setRenderTarget(this.maskTarget);
+    this.quad.render(renderer);
+
+    // 2. distance along each row
+    this.rowMaterial.uniforms.radius.value = radius;
+    this.quad.material = this.rowMaterial;
+    renderer.setRenderTarget(this.distTarget);
+    this.quad.render(renderer);
+
+    // 3. add the column, into a stroke, onto the canvas
+    const stroke = this.strokeMaterial.uniforms;
+    stroke.radius.value = radius;
+    stroke.halfWidth.value = halfWidth;
+    stroke.lineColor.value.set(lineColor);
+    stroke.bgColor.value.set(bgColor);
+    stroke.drawBackground.value = onlyLines ? 1 : 0;
+    stroke.transparentBackground.value = transparent ? 1 : 0;
+    this.strokeMaterial.blending =
       onlyLines && !transparent ? THREE.NoBlending : THREE.NormalBlending;
 
-    const autoClear = renderer.autoClear;
+    this.quad.material = this.strokeMaterial;
+    renderer.setRenderTarget(previousTarget);
     renderer.autoClear = false;
     // lines on transparency have to start from an empty frame, or they land on
     // top of the shaded render that is still sitting in the buffer
