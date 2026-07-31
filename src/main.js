@@ -852,6 +852,71 @@ document.getElementById("panelToggle").addEventListener("click", () => {
 });
 
 /*
+ * The panel folds, a group at a time. Which groups are open is about the desk
+ * rather than the scene, so it stays out of the settings string — a link you
+ * send someone should carry the arrangement, not how you had your controls.
+ */
+const FOLD_KEY = "plate-flow:folds";
+const FOLD_OPEN = ["object", "sequence", "change"];
+
+let foldState = {};
+try {
+  foldState = JSON.parse(localStorage.getItem(FOLD_KEY) || "{}");
+} catch {
+  foldState = {};
+}
+
+for (const fold of document.querySelectorAll(".fold")) {
+  const name = fold.dataset.fold;
+  const head = fold.querySelector(".fold-head");
+  const set = (open) => {
+    fold.dataset.open = String(open);
+    head.setAttribute("aria-expanded", String(open));
+  };
+  set(name in foldState ? foldState[name] : FOLD_OPEN.includes(name));
+  head.addEventListener("click", () => {
+    const open = fold.dataset.open !== "true";
+    set(open);
+    foldState[name] = open;
+    try {
+      localStorage.setItem(FOLD_KEY, JSON.stringify(foldState));
+    } catch {
+      // private browsing, or storage full: the folds just are not remembered
+    }
+  });
+}
+
+/*
+ * Controls that do nothing in the current state. Left live they read as broken
+ * — line width with the lines off, samples on a vector export — and the honest
+ * answer is not to hide them, which makes the panel jump around underneath the
+ * cursor, but to show they are not in play.
+ */
+const gated = Array.from(document.querySelectorAll("[data-needs]"));
+const available = {};
+
+function refreshAvailable() {
+  const next = {
+    // sheets are what curl, so it says nothing about a sequence of plates
+    paper: params.morph < 1,
+    // the traced pass still runs for an export even with idle tracing off
+    traced: params.trace >= 0.5 || params.engine < 0.5,
+    lines: Math.round(params.lines) !== 0,
+    pixels: Math.round(params.format) === 0,
+    samples: Math.round(params.format) === 0 && params.engine < 0.5,
+  };
+
+  let changed = false;
+  for (const key of Object.keys(next)) {
+    if (available[key] !== next[key]) changed = true;
+    available[key] = next[key];
+  }
+  if (!changed) return; // it runs every frame; the DOM should not
+
+  for (const el of gated) el.dataset.off = String(!available[el.dataset.needs]);
+}
+
+/*
  * Every setting — layout, lighting, colours, camera — round-trips through one
  * string. It goes in the URL hash, in localStorage so a bare reload comes back
  * as you left it, and in a field in the panel you can copy out and paste back.
@@ -1764,6 +1829,7 @@ function animate() {
 
   measureStacks();
   rankByHeight();
+  refreshAvailable();
   hovered = dragIndex >= 0 ? dragIndex : pickPlate();
   if (dragIndex < 0) canvas.style.cursor = hovered >= 0 ? "grab" : "";
 

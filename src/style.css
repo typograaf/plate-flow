@@ -122,7 +122,9 @@ body {
   z-index: 3;
   top: 24px;
   right: 24px;
-  width: 216px;
+  /* wide enough for the longest label and a whole hex code, both of which the
+     narrower panel was quietly cutting off */
+  width: 244px;
   padding: 12px;
   border: 1px solid var(--line);
   background: var(--panel-bg);
@@ -157,10 +159,7 @@ body {
 }
 
 .panel-body {
-  margin-top: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  margin-top: 10px;
   /* the panel is taller than a short window once lighting is in it */
   max-height: calc(100vh - 96px);
   overflow-y: auto;
@@ -168,24 +167,55 @@ body {
   scrollbar-width: thin;
 }
 
-.group {
-  margin: 6px 0 0;
-  color: var(--ink-soft);
+/* Each group folds on its own: the handful you want at any moment are from the
+   same one, and forty controls in a single scroll is a list to be searched. */
+.fold + .fold {
+  border-top: 1px solid var(--line);
+}
+
+.fold-head {
+  all: unset;
+  cursor: pointer;
+  display: block;
+  width: 100%;
+  padding: 7px 0;
+  font-family: inherit;
+  font-size: 9px;
   letter-spacing: 0.14em;
   text-transform: uppercase;
-  font-size: 9px;
+  color: var(--ink-soft);
 }
 
-.group:first-child {
-  margin-top: 0;
+.fold-head:hover {
+  color: var(--ink);
 }
 
-.settings {
+.fold-head::after {
+  content: "–";
+  float: right;
+}
+
+.fold[data-open="false"] .fold-head::after {
+  content: "+";
+}
+
+.fold[data-open="false"] .fold-body {
+  display: none;
+}
+
+.fold-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 10px;
+}
+
+.row {
   display: flex;
   gap: 6px;
 }
 
-.settings input {
+.row input {
   flex: 1;
   min-width: 0;
   font-family: inherit;
@@ -197,16 +227,16 @@ body {
   padding: 4px 6px;
 }
 
-.settings input:focus {
+.row input:focus {
   outline: none;
   border-color: var(--ink);
 }
 
-.settings button:only-child {
+.row button:only-child {
   flex: 1;
 }
 
-.settings button {
+.row button {
   font-family: inherit;
   font-size: 10px;
   letter-spacing: 0.06em;
@@ -217,16 +247,33 @@ body {
   cursor: pointer;
 }
 
-.settings button:hover {
+.row button:hover {
   border-color: var(--ink);
 }
 
 .ctl {
   display: grid;
-  grid-template-columns: 46px 1fr 40px;
+  grid-template-columns: 68px 1fr 42px;
   align-items: center;
   gap: 8px;
   color: var(--ink-soft);
+}
+
+/* a hex code is wider than a number, and the swatch can give up the room */
+.ctl-color {
+  grid-template-columns: 68px 1fr 52px;
+}
+
+/* the switch is 22px whatever happens, so the words get the rest */
+.ctl-toggle {
+  grid-template-columns: 68px auto 1fr;
+}
+
+/* A control that does nothing in the current state reads as broken. These dim
+   rather than disappear, so the panel does not jump under the cursor. */
+.ctl[data-off="true"] {
+  opacity: 0.3;
+  pointer-events: none;
 }
 
 .ctl output {
