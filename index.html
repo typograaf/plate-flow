@@ -154,16 +154,40 @@
           <output for="trace">when idle</output>
         </label>
 
+        <p class="group">frame</p>
+        <label class="ctl ctl-select">
+          <span>aspect</span>
+          <select id="aspect">
+            <option value="0">window</option>
+            <option value="1">1:1</option>
+            <option value="0.8">4:5</option>
+            <option value="1.25">5:4</option>
+            <option value="1.5">3:2</option>
+            <option value="1.7778">16:9</option>
+            <option value="2.3333">21:9</option>
+          </select>
+        </label>
+
         <p class="group">export</p>
         <label class="ctl">
-          <span>size</span>
-          <input type="range" id="size" min="1" max="4" step="1" value="2" />
-          <output id="sizeOut">2x</output>
+          <span>width</span>
+          <input type="range" id="width" min="640" max="6000" step="80" value="2400" />
+          <output id="widthOut">2400</output>
+        </label>
+        <label class="ctl">
+          <span>oversample</span>
+          <input type="range" id="over" min="1" max="3" step="1" value="2" />
+          <output id="overOut">2x</output>
         </label>
         <label class="ctl">
           <span>samples</span>
           <input type="range" id="shots" min="100" max="6000" step="100" value="1500" />
           <output id="shotsOut">1500</output>
+        </label>
+        <label class="ctl ctl-toggle">
+          <span>alpha</span>
+          <input type="checkbox" id="alpha" checked />
+          <output for="alpha">no backdrop</output>
         </label>
         <div class="settings">
           <button type="button" id="exportImage">render</button>

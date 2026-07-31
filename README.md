@@ -53,27 +53,37 @@ the damping ratio, from a dead-stop settle to a loose overshoot.
 
 ## Export
 
-`render` in the panel saves a PNG. It is not a screenshot: an export is the one
-moment nothing has to stay interactive, so it spends what the live view cannot.
-The buffer is rendered at a multiple of the window, the full sample budget is
-spent, and the image is scaled down on the way out.
+`render` in the panel saves a PNG at whatever size and aspect you set, with the
+backdrop dropped for a transparent alpha channel if `alpha` is on. It is not a
+screenshot: an export is the one moment nothing has to stay interactive, so it
+spends what the live view cannot. The frame is rendered at `oversample` times
+the output size, the full sample budget is spent, and the image is scaled down
+on the way out.
+
+Transparency is a background question, not an environment one. Dropping
+`scene.background` leaves the plates lit exactly as they were — the environment
+still lights them and still shows in their reflections — while rays that hit
+nothing come back with no alpha instead of backdrop colour.
+
+`aspect` also reframes the live view, letterboxed into the window, so what you
+compose is what you export.
 
 That downscale is the point. Averaging several independent per-pixel estimates
 into every output pixel is a noise reduction in its own right, and a cheap one.
 Measured at a fixed 60 samples with the denoiser off, rendering large and
 scaling back to window size:
 
-| render size | noise |
+| oversample | noise |
 |---|---|
 | 1x | 7.52 |
 | 2x | 4.67 |
 | 3x | 3.91 |
 
 Against the metric's structural floor of about 2.6, that is close to the
-theoretical 2x and 3x reduction — so a 2x export is worth roughly four times
-the samples, and 3x about nine times. `size` and `samples` set the trade;
-`render` becomes `cancel` while it works, and interaction is frozen so nothing
-moves under it. The scale is clamped to the driver's texture limit.
+theoretical 2x and 3x reduction — so 2x oversampling is worth roughly four
+times the samples, and 3x about nine times. `render` becomes `cancel` while it
+works, and interaction is frozen so nothing moves under it. The oversample is
+clamped to the driver's texture limit.
 
 ## Settings
 

@@ -44,8 +44,11 @@ const params = {
   denoise: 0.7,
   roughness: 0.3,
   detail: 0.35,
-  size: 2,
+  aspect: 0,
+  width: 2400,
+  over: 2,
   shots: 1500,
+  alpha: 1,
   trace: 1,
   color: "#f2f0ec",
   bg: "#d9dbdc",
@@ -60,7 +63,13 @@ const view = { az: null, pol: null, zoom: 1 };
 // ---------------------------------------------------------------- renderer --
 
 const canvas = document.getElementById("stage");
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, preserveDrawingBuffer: true });
+const renderer = new THREE.WebGLRenderer({
+  canvas,
+  antialias: false,
+  alpha: true, // so an export can drop the backdrop and keep an alpha channel
+  preserveDrawingBuffer: true, // so the canvas can be read back to save it
+});
+renderer.setClearColor(0x000000, 0);
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
@@ -389,8 +398,9 @@ function markChanged(geometry = true) {
 }
 
 function setPointer(e) {
-  pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
-  pointer.y = -(e.clientY / window.innerHeight) * 2 + 1;
+  const rect = canvas.getBoundingClientRect();
+  pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
   pointerInside = true;
 }
 
@@ -590,8 +600,11 @@ const NUMERIC_KEYS = [
   "denoise",
   "roughness",
   "detail",
-  "size",
+  "aspect",
+  "width",
+  "over",
   "shots",
+  "alpha",
   "trace",
 ];
 const STORE_KEY = "plate-flow:settings";
@@ -750,7 +763,33 @@ bindSlider("roughness", "roughness", f2, () => {
   material.roughness = params.roughness;
   markChanged(false);
 });
-bindSlider("size", "size", (v) => `${Math.round(v)}x`, () => {});
+bindSlider("width", "width", (v) => String(Math.round(v)), () => {});
+bindSlider("over", "over", (v) => `${Math.round(v)}x`, () => {});
+
+const aspectSelect = document.getElementById("aspect");
+const syncAspect = () => {
+  const match = Array.from(aspectSelect.options).find(
+    (option) => Math.abs(parseFloat(option.value) - params.aspect) < 0.01
+  );
+  aspectSelect.value = match ? match.value : "0";
+};
+syncAspect();
+syncers.push(syncAspect);
+aspectSelect.addEventListener("change", () => {
+  params.aspect = parseFloat(aspectSelect.value);
+  onResize();
+  writeHash();
+});
+const alphaToggle = document.getElementById("alpha");
+const syncAlpha = () => {
+  alphaToggle.checked = params.alpha >= 0.5;
+};
+syncAlpha();
+syncers.push(syncAlpha);
+alphaToggle.addEventListener("change", () => {
+  params.alpha = alphaToggle.checked ? 1 : 0;
+  writeHash();
+});
 bindSlider("shots", "shots", (v) => String(Math.round(v)), () => {});
 bindSlider("detail", "detail", f2, () => {
   material.userData.setDetail(params.detail);
@@ -763,6 +802,12 @@ bindColor("color", "color", (value) => material.color.set(value));
 bindColor("bg", "bg", (value) => {
   setBackdropColor(backdrop, value);
   applyTheme(value);
+  // the surround, visible whenever the frame is letterboxed, is the backdrop
+  // stepped down so the edge of the frame stays legible
+  document.body.style.backgroundColor = `#${themeColor
+    .set(value)
+    .multiplyScalar(0.78)
+    .getHexString()}`;
 });
 
 /** Take a pasted settings string and put the whole scene back where it was. */
@@ -771,6 +816,7 @@ function applySettings(raw) {
   material.roughness = params.roughness;
   material.userData.setDetail(params.detail);
   syncSliders();
+  onResize();
   updateBrushHud();
   rebuild(true);
   writeHash();
@@ -840,25 +886,31 @@ let exportCancel = false;
 let exportSamples = 0;
 let exportRestore = null;
 let exportLabel = "";
+let exportOutput = null;
 
 const exportButton = document.getElementById("exportImage");
 
 function beginExport() {
+  const frame = viewportSize();
+  const ratio = params.aspect > 0 ? params.aspect : frame.width / frame.height;
+  const outW = Math.round(params.width);
+  const outH = Math.max(1, Math.round(outW / ratio));
+
   // Clamp before allocating: the tracer holds several float targets at this
   // size, and asking for more than the driver's texture limit fails quietly
   // rather than loudly.
   const limit = renderer.capabilities.maxTextureSize;
-  let scale = Math.max(1, Math.round(params.size));
+  let over = Math.max(1, Math.round(params.over));
   while (
-    scale > 1 &&
-    (window.innerWidth * scale > limit ||
-      window.innerHeight * scale > limit ||
-      window.innerWidth * window.innerHeight * scale * scale > 33e6)
+    over > 1 &&
+    (outW * over > limit || outH * over > limit || outW * outH * over * over > 33e6)
   ) {
-    scale -= 1;
+    over -= 1;
   }
-  const w = Math.round(window.innerWidth * scale);
-  const h = Math.round(window.innerHeight * scale);
+
+  const w = outW * over;
+  const h = outH * over;
+  exportOutput = { width: outW, height: outH };
 
   exportRestore = { pixelRatio: renderer.getPixelRatio(), renderScale: pathTracer.renderScale };
   exporting = true;
@@ -874,21 +926,49 @@ function beginExport() {
   pathTracer.renderScale = 1;
   pathTracer.updateCamera();
 
+  /*
+   * Transparency is a background question, not an environment one. Dropping
+   * `scene.background` leaves the plates lit exactly as they were — the
+   * environment still lights them and still shows in their reflections — while
+   * rays that hit nothing come back with no alpha instead of backdrop colour.
+   */
+  if (params.alpha >= 0.5) {
+    scene.background = null;
+    pathTracer.updateEnvironment();
+  }
+
   exportButton.textContent = "cancel";
-  exportLabel = `${w}x${h}`;
+  exportLabel = `${outW}x${outH}${over > 1 ? ` @${over}x` : ""}${
+    params.alpha >= 0.5 ? " alpha" : ""
+  }`;
   mode = params.trace >= 0.5 && tracerReady ? "tracing" : "live";
 }
 
 function finishExport(save) {
   if (save) {
+    // Scaling the oversampled buffer down here is what turns extra pixels into
+    // less noise: every output pixel becomes the mean of several independent
+    // estimates. Saving the large buffer as-is would throw that away.
+    const out = document.createElement("canvas");
+    out.width = exportOutput.width;
+    out.height = exportOutput.height;
+    const ctx = out.getContext("2d");
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(canvas, 0, 0, out.width, out.height);
+
     const link = document.createElement("a");
     link.download = `plate-flow-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.png`;
-    link.href = canvas.toDataURL("image/png");
+    link.href = out.toDataURL("image/png");
     link.click();
   }
 
   exporting = false;
   exportCancel = false;
+  if (scene.background !== backdrop) {
+    scene.background = backdrop;
+    pathTracer.updateEnvironment();
+  }
   renderer.setPixelRatio(exportRestore.pixelRatio);
   pathTracer.renderScale = exportRestore.renderScale;
   exportRestore = null;
@@ -1047,14 +1127,31 @@ animate();
 
 // ------------------------------------------------------------------ resize --
 
-function onResize() {
-  if (exporting) return; // the buffer is deliberately not the window size
+/** Largest box of the chosen aspect that fits the window, or the window. */
+function viewportSize() {
   const w = window.innerWidth;
   const h = window.innerHeight;
-  camera.aspect = w / h;
+  if (params.aspect <= 0) return { width: w, height: h };
+
+  const ratio = params.aspect;
+  let width = w;
+  let height = Math.round(w / ratio);
+  if (height > h) {
+    height = h;
+    width = Math.round(h * ratio);
+  }
+  return { width, height };
+}
+
+function onResize() {
+  if (exporting) return; // the buffer is deliberately not the window size
+  const { width, height } = viewportSize();
+  canvas.style.width = `${width}px`;
+  canvas.style.height = `${height}px`;
+  camera.aspect = width / height;
   camera.updateProjectionMatrix();
-  renderer.setSize(w, h);
-  composer.setSize(w, h);
+  renderer.setSize(width, height, false);
+  composer.setSize(width, height);
   pathTracer.updateCamera();
   markChanged(false);
 }
