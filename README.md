@@ -146,6 +146,14 @@ thresholds are ever retuned:
   gradient marks it along its whole length — which is where the speckle came
   from. The second difference cancels any constant slope at any angle and
   answers only to the break in the surface.
+- **Decide it with hysteresis, on a smoothed signal.** A hard threshold on a
+  value that varies pixel to pixel dithers along every edge that sits near it —
+  runs of dots where the detector keeps changing its mind. The strength is
+  averaged over its neighbours before the decision, and the decision is taken
+  the way an edge detector normally would: clearly-an-edge pixels are kept
+  outright, marginal ones only where they touch a clear one. An isolated dot is
+  only ever a marginal pixel on its own, so it goes; a marginal run along a real
+  edge is kept and joined up.
 - **Decide the threshold on a finer grid.** Turning a strength into a mask is a
   hard decision, so at one sample per pixel it alternates on and off along any
   edge sitting near the threshold, and the strokes come out broken and

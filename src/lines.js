@@ -57,6 +57,7 @@ export class LinePass {
         minFilter: filter,
         magFilter: filter,
       });
+    this.strengthTarget = buffer(THREE.NearestFilter);
     this.maskTarget = buffer(THREE.NearestFilter);
     // the last pass reads this at a lower resolution than it was written, and a
     // distance field is the one thing that survives that gracefully
@@ -140,14 +141,65 @@ export class LinePass {
           float creaseKnee = 0.5 / (1.0 + normalSensitivity * 8.0);
 
           float covered = step(dc, cameraFar * 0.999);
-          bool isEdge = relative > depthKnee || (normalDiff > creaseKnee && covered > 0.5);
 
-          gl_FragColor = vec4(isEdge ? 1.0 : 0.0, 0.0, 0.0, 1.0);
+          // normalised so that 1.0 is exactly at the threshold, whichever test
+          // produced it — the decision itself is made in the next pass
+          float strength = max(relative / depthKnee, (normalDiff / creaseKnee) * covered);
+          gl_FragColor = vec4(strength, 0.0, 0.0, 1.0);
         }
       `,
     });
 
-    /* 2. least squared distance to a marked pixel, along the row */
+    /*
+     * 2. the decision.
+     *
+     * A hard threshold on a signal that varies pixel to pixel dithers along
+     * every edge that sits near it — which is what was left of the speckle:
+     * runs of dots where the detector kept changing its mind. Two things fix
+     * that. The strength is averaged over its neighbours first, so the decision
+     * is made on a coherent value rather than a noisy one. And it is taken with
+     * hysteresis, the way an edge detector normally would: clearly-an-edge
+     * pixels are kept outright, marginal ones only where they touch a clear
+     * one. Marginal pixels sitting on their own — which is all an isolated dot
+     * ever is — are dropped, while marginal runs along a real edge are kept and
+     * joined up.
+     */
+    this.maskMaterial = new THREE.ShaderMaterial({
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+      uniforms: {
+        tStrength: { value: this.strengthTarget.texture },
+        texel: { value: new THREE.Vector2() },
+      },
+      vertexShader: screenVertex,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D tStrength;
+        uniform vec2 texel;
+        varying vec2 vUv;
+
+        void main() {
+          float sum = 0.0;
+          float strongest = 0.0;
+          for (int y = -1; y <= 1; y++) {
+            for (int x = -1; x <= 1; x++) {
+              vec2 uv = vUv + vec2(float(x) * texel.x, float(y) * texel.y);
+              float s = texture2D(tStrength, uv).r;
+              sum += s;
+              if (x != 0 || y != 0) strongest = max(strongest, s);
+            }
+          }
+
+          float smoothed = sum / 9.0;
+          bool strong = smoothed > 1.0;
+          bool marginal = smoothed > 0.45 && strongest > 1.0;
+
+          gl_FragColor = vec4(strong || marginal ? 1.0 : 0.0, 0.0, 0.0, 1.0);
+        }
+      `,
+    });
+
+    /* 3. least squared distance to a marked pixel, along the row */
     this.rowMaterial = new THREE.ShaderMaterial({
       depthTest: false,
       depthWrite: false,
@@ -178,7 +230,7 @@ export class LinePass {
       `,
     });
 
-    /* 3. add the column, turn distance into a stroke, and composite */
+    /* 4. add the column, turn distance into a stroke, and composite */
     this.strokeMaterial = new THREE.ShaderMaterial({
       transparent: true,
       depthTest: false,
@@ -249,10 +301,12 @@ export class LinePass {
     const w = Math.round(width * scale);
     const h = Math.round(height * scale);
     this.normalTarget.setSize(w, h);
+    this.strengthTarget.setSize(w, h);
     this.maskTarget.setSize(w, h);
     this.distTarget.setSize(w, h);
     const texel = new THREE.Vector2(1 / w, 1 / h);
     this.edgeMaterial.uniforms.texel.value.copy(texel);
+    this.maskMaterial.uniforms.texel.value.copy(texel);
     this.rowMaterial.uniforms.texel.value.copy(texel);
     this.strokeMaterial.uniforms.texel.value.copy(texel);
     this.strokeMaterial.uniforms.scale.value = scale;
@@ -283,23 +337,28 @@ export class LinePass {
     const halfWidth = Math.max(width, 0.1) / 2;
     const radius = Math.min(Math.ceil(halfWidth * this.scale + 1), MAX_RADIUS);
 
-    // 1. edges to a hard mask
+    // 1. edge strength
     const edge = this.edgeMaterial.uniforms;
     edge.cameraNear.value = camera.near;
     edge.cameraFar.value = camera.far;
     edge.depthSensitivity.value = depth;
     edge.normalSensitivity.value = normal;
     this.quad.material = this.edgeMaterial;
+    renderer.setRenderTarget(this.strengthTarget);
+    this.quad.render(renderer);
+
+    // 2. smoothed, then thresholded with hysteresis
+    this.quad.material = this.maskMaterial;
     renderer.setRenderTarget(this.maskTarget);
     this.quad.render(renderer);
 
-    // 2. distance along each row
+    // 3. distance along each row
     this.rowMaterial.uniforms.radius.value = radius;
     this.quad.material = this.rowMaterial;
     renderer.setRenderTarget(this.distTarget);
     this.quad.render(renderer);
 
-    // 3. add the column, into a stroke, onto the canvas
+    // 4. add the column, into a stroke, onto the canvas
     const stroke = this.strokeMaterial.uniforms;
     stroke.radius.value = radius;
     stroke.halfWidth.value = halfWidth;
