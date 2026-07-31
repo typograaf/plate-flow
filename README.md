@@ -113,66 +113,77 @@ clamped to the driver's texture limit.
 
 Outlines are not a shading problem, so the line pass does not touch the lit
 render. The scene is drawn once more with a normal material into a target that
-also keeps its depth, and the lines are found in those two buffers: a jump in
-depth is a silhouette, a turn in the normal is a crease. Doing it in screen
-space rather than from the geometry is what makes silhouettes come out
+also keeps its depth, and the lines are found afterwards in those two buffers: a
+jump in depth is a silhouette, a turn in the normal is a crease. Doing it in
+screen space rather than from the geometry is what makes silhouettes come out
 view-dependent and correct — the outline of a curled sheet is not an edge that
 exists anywhere in its mesh.
 
-That mask is then **traced to paths**, and the paths are drawn as strokes — on a
-canvas over the render for the live view, into the image for a PNG export, and
-as `<path>` elements for SVG. All three draw the same curves.
+The detector answers with a *strength*, not a stroke, and drawing that directly
+gives lines that fade in and out and taper away wherever the signal weakens. So
+it is thresholded to a hard one-pixel mask, and the mask is then grown by a
+fixed radius. Growing a mask by a disc is what makes every stroke the same
+width regardless of how strong its edge was, and it rounds the ends and corners
+for nothing — the end of a dilated line *is* a half-disc.
 
-Drawing the mask directly on the GPU was tried at length and kept showing its
-workings. A stroke made by growing the mask is ragged wherever the mask is
-ragged. Closing the gaps morphologically welds two nearby lines into a wedge,
-because a disc cannot tell a gap along a line from the space between two.
-A path has none of those problems: it is a curve with a width, and the canvas
-draws it the way it draws any other stroke.
+The growth is a Euclidean distance transform, which is separable: the least
+dx² + dy² over a square window is the least dy² added to the least dx² of each
+row. Two cheap one-dimensional passes rather than a quadratic one, and exact
+rather than an approximation to a disc. `width` is in pixels and is scaled by
+the export oversample, so a stroke keeps its weight in the saved image.
 
-What that costs is a read back from the GPU and a walk over the mask, which is
-far too slow for every frame — and does not need to be. With the idle drift
-paused there is nothing to redraw until something moves, so it runs once the
-scene settles, exactly like the path tracer.
+Two things the first version got wrong, both worth keeping in mind if the
+thresholds are ever retuned:
 
-Four things the detector needs, each of which was learned the hard way:
-
+- **Scale.** The interesting depth jumps span orders of magnitude, from the step
+  between two overlapping sheets to the drop to the background. Answering them
+  linearly either loses every interior line or floods the frame, so the test is
+  relative to the distance at that pixel and shaped by a knee.
 - **A knee, not a slope.** An edge is a discontinuity. A smoothly curved surface
   has a depth gradient and a turning normal at every pixel, so responding in
-  proportion marks the whole object rather than its edges.
+  proportion paints the whole object grey instead of drawing its edges.
 - **The second difference, not the first.** A flat surface seen at a grazing
   angle has a large depth gradient and no edge anywhere on it, so testing the
-  gradient marks it along its whole length. The second difference cancels any
-  constant slope at any angle.
-- **Hysteresis, on a smoothed signal.** A hard threshold on a value that varies
-  pixel to pixel dithers along every edge that sits near it. Clearly-an-edge
-  pixels are kept outright, marginal ones only where they touch a clear one.
-- **Junctions found by crossing number, not neighbour count.** On an
-  eight-connected skeleton a line stepping diagonally has three neighbours at
-  every step of its staircase, so counting neighbours calls every step a
-  junction and cuts the line at each one. Counting how many separate runs of
-  neighbours a pixel has gives one for an end, two along a line, three or more
-  at a real junction.
-- **Smoothing the chain before simplifying.** Thinning returns a chain that
-  steps between whole pixels, so a smooth arc arrives as a staircase with a
-  pixel of jitter on it. Simplifying that directly keeps the jitter as genuine
-  detail and the curves come out shaky; a short moving average along the chain
-  removes it first.
-- **Thinning, by Zhang–Suen.** The mask comes out two or three pixels wide, and
-  walking a band that wide gives several parallel chains per line — the drawing
-  comes out furry. Suppressing non-maxima across the ridge is the obvious fix
-  and the wrong one: it is a per-pixel test with no way to promise the result
-  stays joined up, and on a diagonal ridge it removes alternate pixels and draws
-  a dashed line. Zhang–Suen only removes a pixel when doing so cannot disconnect
-  its neighbourhood, which is exactly the guarantee a line needs.
+  gradient marks it along its whole length — which is where the speckle came
+  from. The second difference cancels any constant slope at any angle and
+  answers only to the break in the surface.
+- **Decide it with hysteresis, on a smoothed signal.** A hard threshold on a
+  value that varies pixel to pixel dithers along every edge that sits near it —
+  runs of dots where the detector keeps changing its mind. The strength is
+  averaged over its neighbours before the decision, and the decision is taken
+  the way an edge detector normally would: clearly-an-edge pixels are kept
+  outright, marginal ones only where they touch a clear one. An isolated dot is
+  only ever a marginal pixel on its own, so it goes; a marginal run along a real
+  edge is kept and joined up.
+- **Close the gaps morphologically.** At tight spacing the objects genuinely
+  interpenetrate, and the intersection curve is a real edge that happens to be
+  razor thin — the detector finds it in pieces because it is thinner than a
+  pixel in places. No amount of thresholding joins those pieces up. The mask is
+  dilated by the stroke half-width plus a margin and then eroded by the margin,
+  which bridges gaps shorter than twice it and leaves the stroke the width that
+  was asked for. Both halves reuse the same separable distance transform, once
+  against the mask and once against its complement.
+- **Decide the threshold on a finer grid.** Turning a strength into a mask is a
+  hard decision, so at one sample per pixel it alternates on and off along any
+  edge sitting near the threshold, and the strokes come out broken and
+  pixelated. The line pass runs at twice the display resolution and the distance
+  field is read back bilinearly, which is the one thing that downsamples
+  gracefully. An export skips it, since its buffer is already oversampled.
 
-**Stability.** Near-tangent surfaces sit at the detector's threshold, and while
-anything moves they cross it back and forth. The idle drift stops while lines
-are on, so they are found in a still scene — two frames a second apart are
-byte-identical. `min length` then drops anything too short to be a line, which
-is what those marginal detections always are. It is measured on the traced path,
-where length is a real number rather than something a per-pixel test has to
-guess at.
+**Stability.** Near-tangent surfaces sit right at the detector's threshold, and
+while anything moves they cross it back and forth — specks that blink in and
+out. Two things settle it. The idle drift stops while lines are on, so they are
+found in a still scene. And `min length` drops anything too short to be a line,
+which is what those marginal detections always are. Measuring the length of a
+component properly would mean labelling connected components, which is not cheap
+on a GPU, but how much mask lies *near* a pixel says nearly the same thing: a
+long line crossing a window fills a diameter of it, a fragment only contributes
+its own length. Two separable passes, then a threshold — normalised by the local
+thickness, since smoothing and hysteresis leave the mask two or three pixels
+wide and a raw count would measure that as much as length.
+
+Lines export like anything else, and `lines only` with `alpha` gives line art on
+a transparent background, antialiased by the oversample.
 
 ## Vector
 
@@ -192,10 +203,11 @@ the side, so that one never gets crossed. Runs too short to be a line are
 dropped rather than exported as dots.
 
 None of the shading matters here, so `engine` is ignored and there is nothing to
-accumulate: it is one frame and a walk over the mask. `min length` applies here too,
-measured along the traced path: at high sensitivities it takes the same view
-from 120 paths to 50 with the file size barely moving, which is short fragments
-going and long lines staying.
+accumulate: it is one frame and a walk over the mask. `min length` applies here
+too, in both places — the mask filter removes short components before the walk,
+and the walk drops any run still too short to be worth a path. At high
+sensitivities that takes the same view from 471 paths to 275 with the file size
+unchanged, which is short fragments going and long lines staying.
 
 ## Settings
 

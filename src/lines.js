@@ -18,7 +18,10 @@ import { FullScreenQuad } from "three/examples/jsm/postprocessing/Pass.js";
  * out view-dependent and correct, which is the whole point: the outline of a
  * curved sheet is not an edge that exists in its mesh.
  *
- * The detector answers with a strength, which is thresholded to a mask. Growing a mask by a disc is what makes every stroke the same
+ * The detector answers with a strength, not a stroke, and drawing that directly
+ * gives lines that fade in and out and taper away wherever the signal weakens.
+ * So it is thresholded to a hard one-pixel mask, and the mask is then grown by
+ * a fixed radius. Growing a mask by a disc is what makes every stroke the same
  * width regardless of how strong its edge was, and it rounds the ends and the
  * corners for nothing, because the end of a dilated line is a half-disc.
  *
@@ -28,6 +31,9 @@ import { FullScreenQuad } from "three/examples/jsm/postprocessing/Pass.js";
  * quadratic one, and is exact rather than an approximation to a disc.
  */
 
+const MAX_RADIUS = 12; // in pixels; the shader loops are bounded at compile time
+const MAX_SUM = 16;
+const NO_EDGE = 4096; // stands in for infinity, and survives a half-float target
 
 export class LinePass {
   constructor() {
@@ -54,8 +60,13 @@ export class LinePass {
       });
     this.strengthTarget = buffer(THREE.NearestFilter);
     this.maskTarget = buffer(THREE.NearestFilter);
+    this.sumTarget = buffer(THREE.NearestFilter);
+    this.filteredTarget = buffer(THREE.NearestFilter);
     // the last pass reads this at a lower resolution than it was written, and a
     // distance field is the one thing that survives that gracefully
+    this.distTarget = buffer(THREE.NearestFilter);
+    this.dilateTarget = buffer(THREE.NearestFilter);
+    this.finalTarget = buffer(THREE.LinearFilter);
     this.scale = 1;
 
     // readPixels is only guaranteed for RGBA8, so the mask is copied into one
@@ -153,8 +164,6 @@ export class LinePass {
       `,
     });
 
-
-
     /*
      * 2. the decision.
      *
@@ -204,6 +213,235 @@ export class LinePass {
       `,
     });
 
+    /*
+     * 3. drop anything too short to be a line.
+     *
+     * A proper answer would label connected components and measure them, which
+     * is not cheap on a GPU. But how much mask there is *near* a pixel says
+     * nearly the same thing: a long line crossing a window fills a whole
+     * diameter of it, while a fragment only ever contributes its own length. So
+     * the mask is summed over a window and thresholded, in two separable
+     * passes.
+     *
+     * This is what stops the flicker. Near-tangent surfaces sit right at the
+     * detector's threshold, and while anything moves they cross it back and
+     * forth, appearing as specks that blink in and out. Being marginal, they
+     * are also short — so a length floor removes them, and what is left is
+     * only ever the lines that were solidly there.
+     */
+    this.sumMaterial = new THREE.ShaderMaterial({
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+      uniforms: {
+        tMask: { value: this.maskTarget.texture },
+        texel: { value: new THREE.Vector2() },
+        radius: { value: 1 },
+        vertical: { value: 0 },
+      },
+      vertexShader: screenVertex,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D tMask;
+        uniform vec2 texel;
+        uniform float radius;
+        uniform float vertical;
+        varying vec2 vUv;
+
+        void main() {
+          float total = 0.0;
+          for (int i = -${MAX_SUM}; i <= ${MAX_SUM}; i++) {
+            float fi = float(i);
+            if (abs(fi) > radius) continue;
+            vec2 offset = vertical > 0.5
+              ? vec2(0.0, fi * texel.y)
+              : vec2(fi * texel.x, 0.0);
+            total += texture2D(tMask, vUv + offset).r;
+          }
+          gl_FragColor = vec4(total, 0.0, 0.0, 1.0);
+        }
+      `,
+    });
+
+    this.filterMaterial = new THREE.ShaderMaterial({
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+      uniforms: {
+        tMask: { value: this.maskTarget.texture },
+        tSum: { value: this.sumTarget.texture },
+        texel: { value: new THREE.Vector2() },
+        radius: { value: 1 },
+      },
+      vertexShader: screenVertex,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D tMask;
+        uniform sampler2D tSum;
+        uniform vec2 texel;
+        uniform float radius;
+        varying vec2 vUv;
+
+        void main() {
+          if (texture2D(tMask, vUv).r < 0.5) {
+            gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+            return;
+          }
+
+          float total = 0.0;
+          for (int i = -${MAX_SUM}; i <= ${MAX_SUM}; i++) {
+            float fi = float(i);
+            if (abs(fi) > radius) continue;
+            total += texture2D(tSum, vUv + vec2(0.0, fi * texel.y)).r;
+          }
+
+          /*
+           * The mask is not one pixel wide — smoothing and hysteresis leave it
+           * two or three — so a raw count of marked pixels measures thickness
+           * as much as length. Estimating the local thickness and asking for a
+           * proportion of what a full-length line of that thickness would give
+           * cancels it out, and leaves a test that is about length alone.
+           */
+          float local = 0.0;
+          for (int y = -2; y <= 2; y++) {
+            for (int x = -2; x <= 2; x++) {
+              local += texture2D(tMask, vUv + vec2(float(x) * texel.x, float(y) * texel.y)).r;
+            }
+          }
+          float thickness = max(local / 5.0, 0.5);
+          float expected = (2.0 * radius + 1.0) * thickness;
+
+          gl_FragColor = vec4(total >= 0.8 * expected ? 1.0 : 0.0, 0.0, 0.0, 1.0);
+        }
+      `,
+    });
+
+    /* 4. least squared distance to a marked pixel, along the row */
+    this.rowMaterial = new THREE.ShaderMaterial({
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+      uniforms: {
+        tMask: { value: this.maskTarget.texture },
+        texel: { value: new THREE.Vector2() },
+        radius: { value: 1 },
+        invert: { value: 0 },
+      },
+      vertexShader: screenVertex,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D tMask;
+        uniform vec2 texel;
+        uniform float radius;
+        uniform float invert;
+        varying vec2 vUv;
+
+        void main() {
+          float best = ${NO_EDGE}.0;
+          for (int i = -${MAX_RADIUS}; i <= ${MAX_RADIUS}; i++) {
+            float fi = float(i);
+            if (abs(fi) > radius) continue;
+            float m = texture2D(tMask, vUv + vec2(fi * texel.x, 0.0)).r;
+            bool set = invert > 0.5 ? m < 0.5 : m > 0.5;
+            if (set) best = min(best, fi * fi);
+          }
+          gl_FragColor = vec4(best, 0.0, 0.0, 1.0);
+        }
+      `,
+    });
+
+    /*
+     * The column half of a distance transform, thresholded back to a mask.
+     * Used to dilate: every pixel within `limit` of a marked one is marked.
+     */
+    this.columnMaskMaterial = new THREE.ShaderMaterial({
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+      uniforms: {
+        tRows: { value: this.distTarget.texture },
+        texel: { value: new THREE.Vector2() },
+        radius: { value: 1 },
+        limit: { value: 1 },
+      },
+      vertexShader: screenVertex,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D tRows;
+        uniform vec2 texel;
+        uniform float radius;
+        uniform float limit;
+        varying vec2 vUv;
+
+        void main() {
+          float best = ${NO_EDGE}.0;
+          for (int i = -${MAX_RADIUS}; i <= ${MAX_RADIUS}; i++) {
+            float fi = float(i);
+            if (abs(fi) > radius) continue;
+            float row = texture2D(tRows, vUv + vec2(0.0, fi * texel.y)).r;
+            best = min(best, row + fi * fi);
+          }
+          gl_FragColor = vec4(sqrt(best) <= limit ? 1.0 : 0.0, 0.0, 0.0, 1.0);
+        }
+      `,
+    });
+
+    /* 4. add the column, turn distance into a stroke, and composite */
+    this.strokeMaterial = new THREE.ShaderMaterial({
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+      uniforms: {
+        tRows: { value: this.finalTarget.texture },
+        texel: { value: new THREE.Vector2() },
+        radius: { value: 1 },
+        erode: { value: 0.5 },
+        scale: { value: 1 },
+        lineColor: { value: new THREE.Color(0x11161a) },
+        bgColor: { value: new THREE.Color(0xffffff) },
+        drawBackground: { value: 0 },
+        transparentBackground: { value: 0 },
+      },
+      vertexShader: screenVertex,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D tRows;
+        uniform vec2 texel;
+        uniform float radius;
+        uniform float erode;
+        uniform float scale;
+        uniform vec3 lineColor;
+        uniform vec3 bgColor;
+        uniform float drawBackground;
+        uniform float transparentBackground;
+
+        varying vec2 vUv;
+
+        void main() {
+          float best = ${NO_EDGE}.0;
+          for (int i = -${MAX_RADIUS}; i <= ${MAX_RADIUS}; i++) {
+            float fi = float(i);
+            if (abs(fi) > radius) continue;
+            float row = texture2D(tRows, vUv + vec2(0.0, fi * texel.y)).r;
+            best = min(best, row + fi * fi);
+          }
+
+          /*
+           * This measures how far inside the dilated set each pixel sits, so
+           * thresholding it erodes that set back down. Dilating by the stroke
+           * half-width plus a margin and then eroding the margin away is a
+           * closing: it bridges the gaps in a broken run without widening the
+           * stroke, which is what the run of dots along an edge needs, while
+           * pixel-wide detail survives because it was never eroded past.
+           */
+          float inside = sqrt(best);
+          float coverage = smoothstep(erode - 0.5, erode + 0.5, inside);
+
+          if (drawBackground > 0.5 && transparentBackground < 0.5) {
+            gl_FragColor = vec4(mix(bgColor, lineColor, coverage), 1.0);
+          } else {
+            gl_FragColor = vec4(lineColor, coverage);
+          }
+        }
+      `,
+    });
+
     this.copyMaterial = new THREE.ShaderMaterial({
       depthTest: false,
       depthWrite: false,
@@ -231,10 +469,10 @@ export class LinePass {
   readMask(renderer, scene, camera, options) {
     this.buildMask(renderer, scene, camera, options);
 
-    const width = this.maskTarget.width;
-    const height = this.maskTarget.height;
+    const width = this.filteredTarget.width;
+    const height = this.filteredTarget.height;
     this.readTarget.setSize(width, height);
-    this.copyMaterial.uniforms.tMap.value = this.maskTarget.texture;
+    this.copyMaterial.uniforms.tMap.value = this.filteredTarget.texture;
     this.quad.material = this.copyMaterial;
     renderer.setRenderTarget(this.readTarget);
     this.quad.render(renderer);
@@ -266,18 +504,28 @@ export class LinePass {
     this.normalTarget.setSize(w, h);
     this.strengthTarget.setSize(w, h);
     this.maskTarget.setSize(w, h);
+    this.sumTarget.setSize(w, h);
+    this.filteredTarget.setSize(w, h);
+    this.distTarget.setSize(w, h);
+    this.dilateTarget.setSize(w, h);
+    this.finalTarget.setSize(w, h);
     const texel = new THREE.Vector2(1 / w, 1 / h);
     this.edgeMaterial.uniforms.texel.value.copy(texel);
     this.maskMaterial.uniforms.texel.value.copy(texel);
+    this.sumMaterial.uniforms.texel.value.copy(texel);
+    this.filterMaterial.uniforms.texel.value.copy(texel);
+    this.rowMaterial.uniforms.texel.value.copy(texel);
+    this.columnMaskMaterial.uniforms.texel.value.copy(texel);
+    this.strokeMaterial.uniforms.texel.value.copy(texel);
+    this.strokeMaterial.uniforms.scale.value = scale;
   }
 
   /**
-   * Normals and depth, edge strength, the thresholded mask, and the length
-   * filter. This is the whole of it: the lines are drawn from the paths traced
-   * out of this mask, not from the mask itself.
+   * The front half of the pipeline: normals and depth, edge strength, and the
+   * thresholded mask. Shared, because tracing to paths wants to stop here.
    */
   buildMask(renderer, scene, camera, options) {
-    const { depth, normal } = options;
+    const { depth, normal, minLength = 0 } = options;
 
     const background = scene.background;
     scene.background = null;
@@ -303,6 +551,90 @@ export class LinePass {
     renderer.setRenderTarget(this.maskTarget);
     this.quad.render(renderer);
 
-    renderer.setRenderTarget(null);
+    const reach = Math.min(Math.max(Math.ceil((minLength * this.scale) / 2), 1), MAX_SUM);
+    if (minLength > 0.5) {
+      this.sumMaterial.uniforms.radius.value = reach;
+      this.sumMaterial.uniforms.vertical.value = 0;
+      this.quad.material = this.sumMaterial;
+      renderer.setRenderTarget(this.sumTarget);
+      this.quad.render(renderer);
+
+      this.filterMaterial.uniforms.radius.value = reach;
+      this.quad.material = this.filterMaterial;
+      renderer.setRenderTarget(this.filteredTarget);
+      this.quad.render(renderer);
+    } else {
+      // nothing to drop: copy the mask straight through
+      this.copyMaterial.uniforms.tMap.value = this.maskTarget.texture;
+      this.quad.material = this.copyMaterial;
+      renderer.setRenderTarget(this.filteredTarget);
+      this.quad.render(renderer);
+    }
+  }
+
+  /**
+   * @param {object} options
+   *   `onlyLines` draws the background too, replacing whatever is on the canvas;
+   *   otherwise the lines are laid over what is already there.
+   */
+  render(renderer, scene, camera, options) {
+    const { onlyLines, transparent, width, lineColor, bgColor } = options;
+
+    const previousTarget = renderer.getRenderTarget();
+    const autoClear = renderer.autoClear;
+
+    this.buildMask(renderer, scene, camera, options);
+
+    /*
+     * Widths and gaps are measured in the pass's own pixels. The mask is
+     * dilated by the stroke half-width plus a bridging margin, then eroded by
+     * the margin: gaps shorter than twice it close up, and the stroke comes out
+     * the width that was asked for.
+     */
+    const halfWidth = (Math.max(width, 0.1) / 2) * this.scale;
+    const bridge = 2.5 * this.scale;
+    const grow = halfWidth + bridge;
+    const radius = Math.min(Math.ceil(grow + 1), MAX_RADIUS);
+
+    // grow the mask by the stroke width plus the bridging margin
+    this.rowMaterial.uniforms.tMask.value = this.filteredTarget.texture;
+    this.rowMaterial.uniforms.radius.value = radius;
+    this.rowMaterial.uniforms.invert.value = 0;
+    this.quad.material = this.rowMaterial;
+    renderer.setRenderTarget(this.distTarget);
+    this.quad.render(renderer);
+
+    this.columnMaskMaterial.uniforms.radius.value = radius;
+    this.columnMaskMaterial.uniforms.limit.value = grow;
+    this.quad.material = this.columnMaskMaterial;
+    renderer.setRenderTarget(this.dilateTarget);
+    this.quad.render(renderer);
+
+    // distance to the outside of that grown set, so it can be eroded back
+    this.rowMaterial.uniforms.tMask.value = this.dilateTarget.texture;
+    this.rowMaterial.uniforms.invert.value = 1;
+    this.quad.material = this.rowMaterial;
+    renderer.setRenderTarget(this.finalTarget);
+    this.quad.render(renderer);
+
+    // erode by the margin, into a stroke, onto the canvas
+    const stroke = this.strokeMaterial.uniforms;
+    stroke.radius.value = radius;
+    stroke.erode.value = bridge;
+    stroke.lineColor.value.set(lineColor);
+    stroke.bgColor.value.set(bgColor);
+    stroke.drawBackground.value = onlyLines ? 1 : 0;
+    stroke.transparentBackground.value = transparent ? 1 : 0;
+    this.strokeMaterial.blending =
+      onlyLines && !transparent ? THREE.NoBlending : THREE.NormalBlending;
+
+    this.quad.material = this.strokeMaterial;
+    renderer.setRenderTarget(previousTarget);
+    renderer.autoClear = false;
+    // lines on transparency have to start from an empty frame, or they land on
+    // top of the shaded render that is still sitting in the buffer
+    if (onlyLines && transparent) renderer.clear(true, false, false);
+    this.quad.render(renderer);
+    renderer.autoClear = autoClear;
   }
 }

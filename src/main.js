@@ -22,7 +22,7 @@ import { buildPlateMaterial } from "./material.js";
 import { computeLayout, layoutBounds, defaultView } from "./layout.js";
 import { plateShape, paperShape } from "./shapes.js";
 import { LinePass } from "./lines.js";
-import { traceMask, buildSVG, strokePaths } from "./trace.js";
+import { traceMask, buildSVG } from "./trace.js";
 
 const MAX_PLATES = 96;
 const UP = new THREE.Vector3(0, 1, 0);
@@ -245,85 +245,21 @@ pathTracer.renderToCanvasCallback = (target, r, quad) => {
 };
 
 const linePass = new LinePass();
-const lineLayer = document.getElementById("lineLayer");
-const lineContext = lineLayer.getContext("2d");
 
-/*
- * Lines are traced to paths and then drawn as strokes, rather than being drawn
- * on the GPU from the mask directly. Every attempt at the latter showed its
- * workings: ragged where the mask was ragged, and wedged wherever a
- * morphological step could not tell two nearby lines from one broken one. A
- * path has none of those problems — it is a curve with a width, and the canvas
- * draws it the same way it draws any other stroke.
- *
- * It costs a read back from the GPU and a walk over the mask, which is far too
- * slow for every frame. It does not need to be: with the drift paused there is
- * nothing to redraw until something actually moves, so this runs once the
- * scene settles, exactly like the path tracer.
- */
-let tracedLines = null;
-let linesDirty = true;
-
-const TRACE_LIMIT = 1500; // longest side to trace at; paths scale up for free
-
-function traceLines(width, height, minLength) {
-  const longest = Math.max(width, height);
-  const shrink = Math.min(1, TRACE_LIMIT / longest);
-  const traceW = Math.max(2, Math.round(width * shrink));
-  const traceH = Math.max(2, Math.round(height * shrink));
-
-  linePass.setSize(traceW, traceH, 1);
-  const mask = linePass.readMask(renderer, scene, camera, {
+/** Lines replace the frame when they are the whole picture, else they go over it. */
+function drawLines() {
+  linePass.render(renderer, scene, camera, {
+    onlyLines: Math.round(params.lines) === 1,
+    transparent: exporting && params.alpha >= 0.5,
+    // an oversampled export renders more pixels per output pixel, so the
+    // stroke has to grow with it or it comes out proportionally finer
+    width: params.lineWidth * exportOversample,
+    minLength: params.minLine * exportOversample,
     depth: params.edges,
     normal: params.creases,
+    lineColor: params.ink,
+    bgColor: params.bg,
   });
-
-  return {
-    paths: traceMask(mask.pixels, mask.width, mask.height, { minLength: minLength * shrink }),
-    width: traceW,
-    height: traceH,
-  };
-}
-
-/** @param {CanvasRenderingContext2D} ctx */
-function paintLines(ctx, traced, width, height, lineWidth, opaque) {
-  ctx.clearRect(0, 0, width, height);
-  if (opaque) {
-    ctx.fillStyle = params.bg;
-    ctx.fillRect(0, 0, width, height);
-  }
-  ctx.strokeStyle = params.ink;
-  ctx.lineWidth = lineWidth;
-  ctx.lineCap = "round";
-  ctx.lineJoin = "round";
-  strokePaths(ctx, traced.paths, width / traced.width);
-}
-
-function updateLineLayer() {
-  const { width, height } = viewportSize();
-  const ratio = Math.min(window.devicePixelRatio, 2);
-
-  if (linesDirty || !tracedLines) {
-    tracedLines = traceLines(width, height, params.minLine);
-    linesDirty = false;
-  }
-
-  lineLayer.style.width = `${width}px`;
-  lineLayer.style.height = `${height}px`;
-  if (lineLayer.width !== Math.round(width * ratio)) {
-    lineLayer.width = Math.round(width * ratio);
-    lineLayer.height = Math.round(height * ratio);
-  }
-
-  lineContext.setTransform(ratio, 0, 0, ratio, 0, 0);
-  paintLines(
-    lineContext,
-    tracedLines,
-    width,
-    height,
-    params.lineWidth,
-    Math.round(params.lines) === 1
-  );
 }
 
 const IDLE_MS = 320;
@@ -535,7 +471,6 @@ function markChanged(geometry = true) {
   }
   camDirty = true;
   idleSince = 0;
-  linesDirty = true;
   if (mode === "tracing") {
     mode = "live";
     updateLighting();
@@ -1121,7 +1056,6 @@ let exportLabel = "";
 let exportOutput = null;
 let exportPhase = "idle";
 let exportOversample = 1;
-let exportScale = 1; // output size relative to the window, for line weights
 
 const exportButton = document.getElementById("exportImage");
 
@@ -1159,7 +1093,6 @@ async function beginExport() {
   const h = outH * over;
   exportOutput = { width: outW, height: outH };
   exportOversample = over;
-  exportScale = outW / frame.width;
 
   exportRestore = { pixelRatio: renderer.getPixelRatio(), renderScale: pathTracer.renderScale };
   exporting = true;
@@ -1242,20 +1175,7 @@ function finishExport(save) {
     const ctx = out.getContext("2d");
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
-
-    const linesOnly = Math.round(params.lines) === 1;
-    if (!(params.lines >= 0.5 && linesOnly)) {
-      ctx.drawImage(canvas, 0, 0, out.width, out.height);
-    }
-
-    // strokes go on as strokes, at the output size, so an export carries the
-    // same curves the screen does rather than a scaled copy of its pixels
-    if (params.lines >= 0.5) {
-      const traced = traceLines(out.width, out.height, params.minLine * exportScale);
-      const opaque = linesOnly && params.alpha < 0.5;
-      if (linesOnly && !opaque) ctx.clearRect(0, 0, out.width, out.height);
-      paintLines(ctx, traced, out.width, out.height, params.lineWidth * exportScale, opaque);
-    }
+    ctx.drawImage(canvas, 0, 0, out.width, out.height);
 
     const link = document.createElement("a");
     link.download = `plate-flow-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.png`;
@@ -1266,9 +1186,7 @@ function finishExport(save) {
   exporting = false;
   exportPhase = "idle";
   exportOversample = 1;
-  exportScale = 1;
   exportCancel = false;
-  linesDirty = true;
   if (scene.background !== backdrop) {
     scene.background = backdrop;
     pathTracer.updateEnvironment();
@@ -1342,6 +1260,7 @@ function exportSVG() {
       const mask = linePass.readMask(renderer, scene, camera, {
         depth: params.edges,
         normal: params.creases,
+        minLength: traced,
       });
       const paths = traceMask(mask.pixels, mask.width, mask.height, { minLength: traced });
       const svg = buildSVG(paths, {
@@ -1349,7 +1268,7 @@ function exportSVG() {
         height: outH,
         scale: traceW / outW,
         stroke: params.ink,
-        strokeWidth: +(params.lineWidth * (outW / frame.width)).toFixed(2),
+        strokeWidth: +params.lineWidth.toFixed(2),
         background: params.alpha >= 0.5 ? null : params.bg,
       });
       download(svg, "image/svg+xml", ".svg");
@@ -1484,15 +1403,6 @@ function animate() {
     idleSince = now;
   }
 
-  // lines are only redrawn once nothing is moving; until then the last set
-  // stays up, which is steadier than retracing a scene mid-drag
-  if (params.lines >= 0.5 && !exporting) {
-    lineLayer.style.display = "block";
-    if (linesDirty && !busy && idleSince && now - idleSince > 120) updateLineLayer();
-  } else if (!exporting) {
-    lineLayer.style.display = "none";
-  }
-
   if (exporting && exportPhase !== "render") {
     // handing the scene over, or tracing: keep something on screen meanwhile
     composer.render();
@@ -1502,17 +1412,22 @@ function animate() {
       const done = Math.round(pathTracer.samples);
       setStatus(`rendering ${exportLabel} · ${done}/${exportSamples} samples`);
       if (exportCancel) finishExport(false);
-      // lines are traced and painted at the output size inside finishExport
-      else if (done >= exportSamples) finishExport(true);
+      else if (done >= exportSamples) {
+        if (params.lines >= 0.5) drawLines();
+        finishExport(true);
+      }
     } else {
       composer.render();
+      if (params.lines >= 0.5) drawLines();
       finishExport(!exportCancel);
     }
   } else if (mode === "tracing" && tracerReady) {
     pathTracer.renderSample();
+    if (params.lines >= 0.5) drawLines();
     setStatus(`path traced · ${Math.round(pathTracer.samples)} samples`);
   } else {
     composer.render();
+    if (params.lines >= 0.5) drawLines();
     if (building) {
       setStatus("preparing path trace");
     } else if (
