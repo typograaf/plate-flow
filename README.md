@@ -140,10 +140,18 @@ thresholds are ever retuned:
   relative to the distance at that pixel and shaped by a knee.
 - **A knee, not a slope.** An edge is a discontinuity. A smoothly curved surface
   has a depth gradient and a turning normal at every pixel, so responding in
-  proportion paints the whole object grey instead of drawing its edges. The
-  depth threshold also opens up on surfaces seen close to edge-on, where depth
-  changes fast across a pixel for reasons that have nothing to do with an edge —
-  the view-space normal pays for that.
+  proportion paints the whole object grey instead of drawing its edges.
+- **The second difference, not the first.** A flat surface seen at a grazing
+  angle has a large depth gradient and no edge anywhere on it, so testing the
+  gradient marks it along its whole length — which is where the speckle came
+  from. The second difference cancels any constant slope at any angle and
+  answers only to the break in the surface.
+- **Decide the threshold on a finer grid.** Turning a strength into a mask is a
+  hard decision, so at one sample per pixel it alternates on and off along any
+  edge sitting near the threshold, and the strokes come out broken and
+  pixelated. The line pass runs at twice the display resolution and the distance
+  field is read back bilinearly, which is the one thing that downsamples
+  gracefully. An export skips it, since its buffer is already oversampled.
 
 Lines export like anything else, and `lines only` with `alpha` gives line art on
 a transparent background, antialiased by the oversample.

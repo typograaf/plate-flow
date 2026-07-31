@@ -1086,7 +1086,8 @@ async function beginExport() {
   renderer.setPixelRatio(1);
   renderer.setSize(w, h, false);
   composer.setSize(w, h);
-  linePass.setSize(w, h);
+  // the export buffer is already oversampled, so the line pass need not be
+  linePass.setSize(w, h, 1);
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
   pathTracer.renderScale = 1;
@@ -1374,7 +1375,7 @@ function onResize() {
   camera.updateProjectionMatrix();
   renderer.setSize(width, height, false);
   composer.setSize(width, height);
-  linePass.setSize(width, height);
+  linePass.setSize(width, height, 2);
   pathTracer.updateCamera();
   markChanged(false);
 }

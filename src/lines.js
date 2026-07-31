@@ -31,7 +31,7 @@ import { FullScreenQuad } from "three/examples/jsm/postprocessing/Pass.js";
  * quadratic one, and is exact rather than an approximation to a disc.
  */
 
-const MAX_RADIUS = 8; // in pixels; the shader loops are bounded at compile time
+const MAX_RADIUS = 12; // in pixels; the shader loops are bounded at compile time
 const NO_EDGE = 4096; // stands in for infinity, and survives a half-float target
 
 export class LinePass {
@@ -48,16 +48,20 @@ export class LinePass {
       magFilter: THREE.NearestFilter,
     });
 
-    const buffer = () =>
+    const buffer = (filter) =>
       new THREE.WebGLRenderTarget(1, 1, {
         depthBuffer: false,
         stencilBuffer: false,
+        format: THREE.RedFormat,
         type: THREE.HalfFloatType,
-        minFilter: THREE.NearestFilter,
-        magFilter: THREE.NearestFilter,
+        minFilter: filter,
+        magFilter: filter,
       });
-    this.maskTarget = buffer();
-    this.distTarget = buffer();
+    this.maskTarget = buffer(THREE.NearestFilter);
+    // the last pass reads this at a lower resolution than it was written, and a
+    // distance field is the one thing that survives that gracefully
+    this.distTarget = buffer(THREE.LinearFilter);
+    this.scale = 1;
 
     const screenVertex = /* glsl */ `
       varying vec2 vUv;
@@ -113,20 +117,17 @@ export class LinePass {
           vec3 nc = texture2D(tNormal, vUv).rgb * 2.0 - 1.0;
 
           /*
-           * Both tests need a knee, not a slope. An edge is a discontinuity;
-           * a smoothly curved surface has a depth gradient and a turning normal
-           * at every pixel, and answering those in proportion marks the whole
-           * object rather than its edges.
-           *
-           * The depth threshold also has to open up on surfaces seen close to
-           * edge-on, where depth changes fast across a pixel for reasons that
-           * have nothing to do with an edge. The view-space normal says how
-           * grazing the surface is, so it can pay for itself here.
+           * The second difference, not the first. A flat surface seen at a
+           * grazing angle has a large depth gradient and no edge anywhere on
+           * it, so testing the gradient marks it as edge along its whole
+           * length — which is where most of the speckle came from. The second
+           * difference cancels any constant slope, at any angle, and answers
+           * only to the break in the surface. Curvature leaves a small
+           * residue, which the knee below absorbs.
            */
-          float depthDiff = abs(d1 - dc) + abs(d2 - dc) + abs(d3 - dc) + abs(d4 - dc);
+          float depthDiff = abs(d1 + d2 - 2.0 * dc) + abs(d3 + d4 - 2.0 * dc);
           float relative = depthDiff / max(dc, 0.0005);
-          float grazing = 1.0 / max(abs(nc.z), 0.12);
-          float depthKnee = (0.06 / (1.0 + depthSensitivity * 10.0)) * grazing;
+          float depthKnee = 0.02 / (1.0 + depthSensitivity * 10.0);
 
           vec3 n1 = texture2D(tNormal, vUv + vec2(o.x, 0.0)).rgb * 2.0 - 1.0;
           vec3 n2 = texture2D(tNormal, vUv - vec2(o.x, 0.0)).rgb * 2.0 - 1.0;
@@ -188,6 +189,7 @@ export class LinePass {
         texel: { value: new THREE.Vector2() },
         radius: { value: 1 },
         halfWidth: { value: 0.5 },
+        scale: { value: 1 },
         lineColor: { value: new THREE.Color(0x11161a) },
         bgColor: { value: new THREE.Color(0xffffff) },
         drawBackground: { value: 0 },
@@ -199,6 +201,7 @@ export class LinePass {
         uniform vec2 texel;
         uniform float radius;
         uniform float halfWidth;
+        uniform float scale;
         uniform vec3 lineColor;
         uniform vec3 bgColor;
         uniform float drawBackground;
@@ -216,8 +219,10 @@ export class LinePass {
           }
 
           // one pixel of falloff at the edge of the stroke, and no taper along
-          // it: every point within halfWidth of a marked pixel is solid ink
-          float distance = sqrt(best);
+          // it: every point within halfWidth of a marked pixel is solid ink.
+          // the field was built at a multiple of this resolution, so its
+          // distances are in those finer pixels
+          float distance = sqrt(best) / scale;
           float coverage = 1.0 - smoothstep(halfWidth - 0.5, halfWidth + 0.5, distance);
 
           if (drawBackground > 0.5 && transparentBackground < 0.5) {
@@ -232,14 +237,25 @@ export class LinePass {
     this.quad = new FullScreenQuad(this.edgeMaterial);
   }
 
-  setSize(width, height) {
-    this.normalTarget.setSize(width, height);
-    this.maskTarget.setSize(width, height);
-    this.distTarget.setSize(width, height);
-    const texel = new THREE.Vector2(1 / width, 1 / height);
+  /**
+   * `scale` supersamples the line pass. The threshold that turns a strength
+   * into a mask is a hard decision, so at one sample per pixel it alternates
+   * on and off along any edge that sits near it — which is what makes the
+   * strokes look broken and speckled rather than drawn. Deciding it on a finer
+   * grid and reading the distance field back bilinearly fixes it at the cause.
+   */
+  setSize(width, height, scale = 1) {
+    this.scale = scale;
+    const w = Math.round(width * scale);
+    const h = Math.round(height * scale);
+    this.normalTarget.setSize(w, h);
+    this.maskTarget.setSize(w, h);
+    this.distTarget.setSize(w, h);
+    const texel = new THREE.Vector2(1 / w, 1 / h);
     this.edgeMaterial.uniforms.texel.value.copy(texel);
     this.rowMaterial.uniforms.texel.value.copy(texel);
     this.strokeMaterial.uniforms.texel.value.copy(texel);
+    this.strokeMaterial.uniforms.scale.value = scale;
   }
 
   /**
@@ -265,7 +281,7 @@ export class LinePass {
     scene.background = background;
 
     const halfWidth = Math.max(width, 0.1) / 2;
-    const radius = Math.min(Math.ceil(halfWidth + 1), MAX_RADIUS);
+    const radius = Math.min(Math.ceil(halfWidth * this.scale + 1), MAX_RADIUS);
 
     // 1. edges to a hard mask
     const edge = this.edgeMaterial.uniforms;
