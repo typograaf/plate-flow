@@ -285,6 +285,7 @@ const restQuat = Array.from({ length: MAX_PLATES }, () => new THREE.Quaternion()
 const livePos = Array.from({ length: MAX_PLATES }, () => new THREE.Vector3());
 const lift = new Float32Array(MAX_PLATES);
 const liftVel = new Float32Array(MAX_PLATES);
+const drift = new Float32Array(MAX_PLATES); // the idle float, kept for the frame
 const target = new Float32Array(MAX_PLATES);
 /* Where each plate has been left. A drag adds to this and stays there, so the
    sequence can be sculpted rather than only poked. */
@@ -400,10 +401,9 @@ function refreshPaper() {
  * that count travels: `ease` bends it from a constant rate to a hard S, slow at
  * both ends and quick through the middle.
  *
- * Both stacks keep their last slots rather than their first, so the sheets
- * empty towards the far end and the plates fill back out from it — the pivot of
- * the whole change. The near end is the one the panel covers at the default
- * framing, which is the wrong place for it to happen.
+ * It runs down the frame and back up it: sheets go from the top down, plates
+ * arrive from the bottom up. Both stacks keep their lowest slots, so both halves
+ * pivot on the same place — the floor of the sequence.
  */
 function eased(u) {
   const s = u * u * u * (u * (u * 6 - 15) + 10); // smootherstep
@@ -419,6 +419,33 @@ function measureStacks() {
   const plates = eased(THREE.MathUtils.clamp(params.morph * 2 - 1, 0, 1));
   standing.paper = params.count * (1 - sheets);
   standing.plate = params.count * plates;
+}
+
+/*
+ * Which slot counts as high, measured on screen rather than in the world. Top
+ * is where the eye finds it, so the order has to follow the camera: orbit
+ * underneath the sequence and what was the top of it is now the bottom, and the
+ * change has to run the other way to still read as running downwards.
+ *
+ * It is also the position each object is actually standing at, drag and drift
+ * included, rather than the slot it was laid out in — pull one out of the row
+ * and it leaves with the height it now has.
+ */
+const order = [];
+const rank = new Int32Array(MAX_PLATES);
+const screenY = new Float32Array(MAX_PLATES);
+const project = new THREE.Vector3();
+
+function rankByHeight() {
+  const n = params.count;
+  for (let i = 0; i < n; i++) {
+    project.copy(livePos[i]).project(camera);
+    screenY[i] = project.y; // normalised device coordinates: +1 is the top
+  }
+  order.length = n;
+  for (let i = 0; i < n; i++) order[i] = i;
+  order.sort((a, b) => screenY[b] - screenY[a]);
+  for (let r = 0; r < n; r++) rank[order[r]] = r; // 0 is the topmost
 }
 
 let fitted = 1; // camera distance that frames the current layout at zoom 1
@@ -657,7 +684,7 @@ function pickPlate() {
   for (let i = 0; i < params.count; i++) {
     // an empty slot is not something to grab
     const held = params.count - Math.max(standing.paper, standing.plate);
-    if (i < held) continue;
+    if (rank[i] < held) continue;
 
     pickCenter.copy(livePos[i]).project(camera);
     if (pickCenter.z > 1) continue; // behind the camera
@@ -1564,11 +1591,17 @@ function animate() {
     for (let i = 0; i < params.count; i++) {
       // the drift is what keeps a marginal edge crossing the detector's
       // threshold, so lines get a still scene to be found in
-      const float = params.lines >= 0.5 ? 0 : Math.sin(time * 0.5 + i * 0.55) * 0.07;
+      drift[i] = params.lines >= 0.5 ? 0 : Math.sin(time * 0.5 + i * 0.55) * 0.07;
+      livePos[i].copy(restPos[i]).addScaledVector(UP, lift[i] + drift[i]);
+    }
+    // where everything has ended up decides what counts as the top of it, so
+    // the ranking comes after the positions and before anything is hidden
+    rankByHeight();
+
+    for (let i = 0; i < params.count; i++) {
       const h = lift[i];
-      livePos[i].copy(restPos[i]).addScaledVector(UP, h + float);
       // displaced plates lean and swell a hair, so a pull reads as a gesture
-      tmpQuat.setFromAxisAngle(tiltAxis, h * 0.05 + float * 0.12);
+      tmpQuat.setFromAxisAngle(tiltAxis, h * 0.05 + drift[i] * 0.12);
       const s = 1 + h * 0.012;
 
       for (const stack of stacks) {
@@ -1576,7 +1609,7 @@ function animate() {
         if (!mesh) break;
 
         // an object is either standing in its slot or it is not there
-        mesh.visible = i >= params.count - standing[stack.name];
+        mesh.visible = rank[i] >= params.count - standing[stack.name];
         if (!mesh.visible) continue;
 
         mesh.position.copy(livePos[i]);
