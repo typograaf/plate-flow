@@ -12,6 +12,72 @@
  * pixels back into something that reads as a drawn curve.
  */
 
+/**
+ * Zhang–Suen thinning: erodes the mask to a one-pixel skeleton.
+ *
+ * The mask comes out two or three pixels wide, because the strength is smoothed
+ * before it is thresholded. Walking a band that wide produces several parallel
+ * chains along every line, and the drawing comes out furry — each line built
+ * from a handful of overlapping strokes.
+ *
+ * Suppressing non-maxima across the ridge was the obvious fix and the wrong
+ * one: it is a per-pixel test, and it cannot promise the result stays joined
+ * up. On a diagonal ridge it removes alternate pixels and draws a dashed line.
+ * This is the classic alternative, and its defining property is exactly the one
+ * that matters here — it only removes a pixel when doing so cannot disconnect
+ * its neighbourhood.
+ */
+function thin(marked, width, height) {
+  const at = (x, y) => marked[y * width + x];
+  const doomed = [];
+
+  for (let pass = 0; pass < 40; pass++) {
+    let removed = 0;
+
+    for (const step of [0, 1]) {
+      doomed.length = 0;
+
+      for (let y = 1; y < height - 1; y++) {
+        for (let x = 1; x < width - 1; x++) {
+          if (!at(x, y)) continue;
+
+          const p2 = at(x, y - 1);
+          const p3 = at(x + 1, y - 1);
+          const p4 = at(x + 1, y);
+          const p5 = at(x + 1, y + 1);
+          const p6 = at(x, y + 1);
+          const p7 = at(x - 1, y + 1);
+          const p8 = at(x - 1, y);
+          const p9 = at(x - 1, y - 1);
+
+          const neighbours = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9;
+          if (neighbours < 2 || neighbours > 6) continue;
+
+          // one run of background-to-foreground around the ring means removing
+          // this pixel cannot split what is around it
+          const ring = [p2, p3, p4, p5, p6, p7, p8, p9, p2];
+          let transitions = 0;
+          for (let i = 0; i < 8; i++) if (ring[i] === 0 && ring[i + 1] === 1) transitions++;
+          if (transitions !== 1) continue;
+
+          if (step === 0) {
+            if (p2 * p4 * p6 !== 0 || p4 * p6 * p8 !== 0) continue;
+          } else if (p2 * p4 * p8 !== 0 || p2 * p6 * p8 !== 0) {
+            continue;
+          }
+
+          doomed.push(y * width + x);
+        }
+      }
+
+      for (const i of doomed) marked[i] = 0;
+      removed += doomed.length;
+    }
+
+    if (removed === 0) break;
+  }
+}
+
 // orthogonal first: taking diagonals only when there is no straight step keeps
 // the chains from zig-zagging across pixel corners
 const NEIGHBOURS = [
@@ -165,10 +231,11 @@ export function traceMask(
   pixels,
   width,
   height,
-  { minPoints = 3, minLength = 5, tolerance = 0.6, reach = 4 } = {}
+  { minPoints = 3, minLength = 5, tolerance = 0.6, reach = 7 } = {}
 ) {
   const marked = new Uint8Array(width * height);
   for (let i = 0; i < width * height; i++) marked[i] = pixels[i * 4] > 127 ? 1 : 0;
+  thin(marked, width, height);
 
   const visited = new Uint8Array(width * height);
   const paths = [];
@@ -228,6 +295,33 @@ function pathData(points, scale, precision = 2) {
   const last = points[points.length - 1];
   d += `L${f(last[0])} ${f(last[1])}`;
   return d;
+}
+
+/** The same midpoint-quadratic curve, drawn into a 2D context. */
+export function strokePaths(ctx, paths, scale) {
+  for (const points of paths) {
+    if (points.length < 2) continue;
+    ctx.beginPath();
+    ctx.moveTo(points[0][0] * scale, points[0][1] * scale);
+
+    if (points.length === 2) {
+      ctx.lineTo(points[1][0] * scale, points[1][1] * scale);
+    } else {
+      for (let i = 1; i < points.length - 1; i++) {
+        const [cx, cy] = points[i];
+        const [nx, ny] = points[i + 1];
+        ctx.quadraticCurveTo(
+          cx * scale,
+          cy * scale,
+          ((cx + nx) / 2) * scale,
+          ((cy + ny) / 2) * scale
+        );
+      }
+      const last = points[points.length - 1];
+      ctx.lineTo(last[0] * scale, last[1] * scale);
+    }
+    ctx.stroke();
+  }
 }
 
 export function buildSVG(paths, { width, height, scale, stroke, strokeWidth, background }) {
