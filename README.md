@@ -46,6 +46,7 @@ the damping ratio, from a dead-stop settle to a loose overshoot.
 | `bounces` | light bounces the tracer follows; fewer converges faster |
 | `denoise` | edge-aware filter over the traced image |
 | `plates` (colour) | plate base colour |
+| `roughness` | surface finish, from near-mirror to fully matte |
 | `backdrop` | background colour; the interface flips to light-on-dark when it gets dark |
 | `trace` | path-trace once nothing has moved for a moment |
 

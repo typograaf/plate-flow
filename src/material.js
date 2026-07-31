@@ -58,7 +58,7 @@ function makeSurfaceTexture() {
  * in a real studio is light that bounced off its neighbours — so this is the
  * material that gains the most from the path-traced pass.
  */
-export function buildPlateMaterial(color = "#f2f0ec") {
+export function buildPlateMaterial(color = "#f2f0ec", roughness = 0.3) {
   const surface = makeSurfaceTexture();
 
   // No clearcoat, deliberately. It is the obvious way to get a glaze, but
@@ -67,7 +67,7 @@ export function buildPlateMaterial(color = "#f2f0ec") {
   // simpler one — the glaze comes from low roughness and sheen instead.
   return new THREE.MeshPhysicalMaterial({
     color: new THREE.Color(color),
-    roughness: 0.3,
+    roughness,
     roughnessMap: surface,
     metalness: 0,
     ior: 1.5,

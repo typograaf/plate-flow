@@ -42,6 +42,7 @@ const params = {
   exposure: 1.0,
   bounces: 4,
   denoise: 0.7,
+  roughness: 0.3,
   trace: 1,
   color: "#f2f0ec",
   bg: "#d9dbdc",
@@ -217,7 +218,7 @@ let buildToken = 0;
 
 // ------------------------------------------------------------------ plates --
 
-const material = buildPlateMaterial(params.color);
+const material = buildPlateMaterial(params.color, params.roughness);
 
 const restPos = Array.from({ length: MAX_PLATES }, () => new THREE.Vector3());
 const restQuat = Array.from({ length: MAX_PLATES }, () => new THREE.Quaternion());
@@ -580,6 +581,7 @@ const NUMERIC_KEYS = [
   "exposure",
   "bounces",
   "denoise",
+  "roughness",
   "trace",
 ];
 const STORE_KEY = "plate-flow:settings";
@@ -733,7 +735,13 @@ bindSlider("exposure", "exposure", f2, relight);
 // render
 bindSlider("bounces", "bounces", (v) => String(Math.round(v)), relight);
 bindSlider("denoise", "denoise", f2, () => markChanged(false));
-// colour
+// surface
+bindSlider("roughness", "roughness", f2, () => {
+  material.roughness = params.roughness;
+  markChanged(false);
+});
+// the material was built before the saved settings were read
+material.roughness = params.roughness;
 bindColor("color", "color", (value) => material.color.set(value));
 bindColor("bg", "bg", (value) => {
   setBackdropColor(backdrop, value);
@@ -743,6 +751,7 @@ bindColor("bg", "bg", (value) => {
 /** Take a pasted settings string and put the whole scene back where it was. */
 function applySettings(raw) {
   if (!deserialize(raw)) return;
+  material.roughness = params.roughness;
   syncSliders();
   updateBrushHud();
   rebuild(true);
@@ -851,6 +860,9 @@ async function startTracing() {
 
   mode = "tracing";
   updateLighting();
+  // materials as well as lights: a colour or roughness change does not dirty
+  // the geometry, so without this the traced pass keeps the old surface
+  pathTracer.updateMaterials();
   pathTracer.updateLights();
   pathTracer.updateEnvironment();
   pathTracer.updateCamera();
