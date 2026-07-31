@@ -53,6 +53,7 @@ const params = {
   over: 2,
   shots: 1500,
   alpha: 1,
+  engine: 0, // 0 path traced, 1 raster
   trace: 1,
   color: "#f2f0ec",
   bg: "#d9dbdc",
@@ -666,6 +667,7 @@ const NUMERIC_KEYS = [
   "over",
   "shots",
   "alpha",
+  "engine",
   "trace",
 ];
 const STORE_KEY = "plate-flow:settings";
@@ -853,6 +855,17 @@ bindSlider("curl", "curl", f2, () => {
 });
 bindSlider("twist", "twist", (v) => `${Math.round(v)}°`, () => rebuild());
 
+const engineSelect = document.getElementById("engine");
+const syncEngine = () => {
+  engineSelect.value = params.engine >= 0.5 ? "1" : "0";
+};
+syncEngine();
+syncers.push(syncEngine);
+engineSelect.addEventListener("change", () => {
+  params.engine = parseFloat(engineSelect.value);
+  writeHash();
+});
+
 const aspectSelect = document.getElementById("aspect");
 const syncAspect = () => {
   const match = Array.from(aspectSelect.options).find(
@@ -976,6 +989,7 @@ let exportSamples = 0;
 let exportRestore = null;
 let exportLabel = "";
 let exportOutput = null;
+let exportPhase = "idle";
 
 const exportButton = document.getElementById("exportImage");
 
@@ -985,7 +999,13 @@ document.getElementById("resetOffsets").addEventListener("click", () => {
   markChanged();
 });
 
-function beginExport() {
+/**
+ * Two engines. The path tracer is the one that resolves bounced light, and it
+ * costs seconds to minutes; the rasteriser is the live view, and it costs a
+ * frame. Which one an export uses is its own choice, not a side effect of what
+ * the live view happens to be doing.
+ */
+async function beginExport() {
   const frame = viewportSize();
   const ratio = params.aspect > 0 ? params.aspect : frame.width / frame.height;
   const outW = Math.round(params.width);
@@ -1009,6 +1029,7 @@ function beginExport() {
 
   exportRestore = { pixelRatio: renderer.getPixelRatio(), renderScale: pathTracer.renderScale };
   exporting = true;
+  exportPhase = "setup";
   exportCancel = false;
   exportSamples = Math.max(1, Math.round(params.shots));
 
@@ -1019,24 +1040,59 @@ function beginExport() {
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
   pathTracer.renderScale = 1;
-  pathTracer.updateCamera();
 
   /*
    * Transparency is a background question, not an environment one. Dropping
-   * `scene.background` leaves the plates lit exactly as they were — the
-   * environment still lights them and still shows in their reflections — while
+   * `scene.background` leaves the subject lit exactly as it was — the
+   * environment still lights it and still shows in its reflections — while
    * rays that hit nothing come back with no alpha instead of backdrop colour.
    */
   if (params.alpha >= 0.5) {
     scene.background = null;
-    pathTracer.updateEnvironment();
+    /* Bloom writes alpha across the whole frame — a transparent export came out
+       with an eighth of an alpha everywhere the backdrop used to be. Glow has
+       nowhere to land without a background behind it, so it comes off. The
+       traced path is unaffected: its own quad overwrites the frame. */
+    bloom.enabled = false;
   }
 
   exportButton.textContent = "cancel";
+  const traced = params.engine < 0.5;
   exportLabel = `${outW}x${outH}${over > 1 ? ` @${over}x` : ""}${
     params.alpha >= 0.5 ? " alpha" : ""
   }`;
-  mode = params.trace >= 0.5 && tracerReady ? "tracing" : "live";
+
+  if (traced) {
+    mode = "tracing";
+    updateLighting();
+    setStatus(`preparing ${exportLabel}`);
+    try {
+      if (!tracerReady || geoDirty) {
+        await pathTracer.setSceneAsync(scene, camera);
+        tracerReady = true;
+        geoDirty = false;
+      } else {
+        pathTracer.updateMaterials();
+        pathTracer.updateLights();
+        pathTracer.updateEnvironment();
+      }
+      pathTracer.updateCamera();
+    } catch (error) {
+      console.error("Plate Flow: could not prepare the path traced export", error);
+      finishExport(false);
+      return;
+    }
+  } else {
+    mode = "live";
+    updateLighting();
+    if (params.alpha >= 0.5) pathTracer.updateEnvironment();
+  }
+
+  if (exportCancel) {
+    finishExport(false);
+    return;
+  }
+  exportPhase = "render";
 }
 
 function finishExport(save) {
@@ -1059,6 +1115,7 @@ function finishExport(save) {
   }
 
   exporting = false;
+  exportPhase = "idle";
   exportCancel = false;
   if (scene.background !== backdrop) {
     scene.background = backdrop;
@@ -1067,6 +1124,7 @@ function finishExport(save) {
   renderer.setPixelRatio(exportRestore.pixelRatio);
   pathTracer.renderScale = exportRestore.renderScale;
   exportRestore = null;
+  bloom.enabled = true;
   controls.enabled = true;
   exportButton.textContent = "render";
   onResize();
@@ -1194,7 +1252,10 @@ function animate() {
     idleSince = now;
   }
 
-  if (exporting) {
+  if (exporting && exportPhase === "setup") {
+    // still handing the scene over; keep something on screen meanwhile
+    composer.render();
+  } else if (exporting) {
     if (mode === "tracing" && tracerReady) {
       pathTracer.renderSample();
       const done = Math.round(pathTracer.samples);

@@ -60,7 +60,19 @@ the damping ratio, from a dead-stop settle to a loose overshoot.
 ## Export
 
 `render` in the panel saves a PNG at whatever size and aspect you set, with the
-backdrop dropped for a transparent alpha channel if `alpha` is on. It is not a
+backdrop dropped for a transparent alpha channel if `alpha` is on.
+
+`engine` picks which renderer draws it, independently of what the live view is
+doing. The path tracer is the one that resolves bounced light and costs seconds
+to minutes; the rasteriser is the live view and costs a frame. Oversampling,
+framing and transparency work the same either way — measured on the same scene,
+raster took 2.8s against 26s traced.
+
+One difference: a transparent raster export drops bloom. Bloom writes alpha
+across the whole frame, so an alpha export came out with roughly an eighth of an
+alpha everywhere the backdrop used to be, and glow has nowhere to land without a
+background behind it anyway. The traced path is unaffected, since its own quad
+overwrites the frame. It is not a
 screenshot: an export is the one moment nothing has to stay interactive, so it
 spends what the live view cannot. The frame is rendered at `oversample` times
 the output size, the full sample budget is spent, and the image is scaled down
