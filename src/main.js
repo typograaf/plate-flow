@@ -43,6 +43,7 @@ const params = {
   bounces: 4,
   denoise: 0.7,
   roughness: 0.3,
+  detail: 0.35,
   trace: 1,
   color: "#f2f0ec",
   bg: "#d9dbdc",
@@ -158,7 +159,7 @@ const workerProbe = (async () => {
     probe.dispose();
   }
 })();
-pathTracer.filterGlossyFactor = 0.5;
+pathTracer.filterGlossyFactor = 1.0;
 // on a 2x display a full-resolution sample is four times the work, which is
 // long enough per frame to feel like a stall — trade a little sharpness back
 pathTracer.renderScale = Math.min(1, 1.5 / renderer.getPixelRatio());
@@ -190,7 +191,10 @@ pathTracer.renderToCanvasCallback = (target, r, quad) => {
   r.autoClear = false;
 
   if (params.denoise > 0.001) {
-    const fade = THREE.MathUtils.clamp(1 - pathTracer.samples / 220, 0.12, 1);
+    // eases off as the estimate improves, but slowly: sampling noise is still
+    // clearly there at several hundred samples, and a filter that has already
+    // switched itself off cannot help with it
+    const fade = THREE.MathUtils.clamp(1 - pathTracer.samples / 1500, 0.32, 1);
     const strength = params.denoise * fade;
     denoiseMaterial.map = target.texture;
     denoiseMaterial.opacity = quad.material.opacity;
@@ -218,7 +222,7 @@ let buildToken = 0;
 
 // ------------------------------------------------------------------ plates --
 
-const material = buildPlateMaterial(params.color, params.roughness);
+const material = buildPlateMaterial(params.color, params.roughness, params.detail);
 
 const restPos = Array.from({ length: MAX_PLATES }, () => new THREE.Vector3());
 const restQuat = Array.from({ length: MAX_PLATES }, () => new THREE.Quaternion());
@@ -582,6 +586,7 @@ const NUMERIC_KEYS = [
   "bounces",
   "denoise",
   "roughness",
+  "detail",
   "trace",
 ];
 const STORE_KEY = "plate-flow:settings";
@@ -740,8 +745,13 @@ bindSlider("roughness", "roughness", f2, () => {
   material.roughness = params.roughness;
   markChanged(false);
 });
+bindSlider("detail", "detail", f2, () => {
+  material.userData.setDetail(params.detail);
+  markChanged(false);
+});
 // the material was built before the saved settings were read
 material.roughness = params.roughness;
+material.userData.setDetail(params.detail);
 bindColor("color", "color", (value) => material.color.set(value));
 bindColor("bg", "bg", (value) => {
   setBackdropColor(backdrop, value);
@@ -752,6 +762,7 @@ bindColor("bg", "bg", (value) => {
 function applySettings(raw) {
   if (!deserialize(raw)) return;
   material.roughness = params.roughness;
+  material.userData.setDetail(params.detail);
   syncSliders();
   updateBrushHud();
   rebuild(true);

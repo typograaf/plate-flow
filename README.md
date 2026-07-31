@@ -47,6 +47,7 @@ the damping ratio, from a dead-stop settle to a loose overshoot.
 | `denoise` | edge-aware filter over the traced image |
 | `plates` (colour) | plate base colour |
 | `roughness` | surface finish, from near-mirror to fully matte |
+| `detail` | strength of the cast-surface scratches and mottle |
 | `backdrop` | background colour; the interface flips to light-on-dark when it gets dark |
 | `trace` | path-trace once nothing has moved for a moment |
 
@@ -151,8 +152,27 @@ Noise in a path traced image falls as roughly one over the square root of the
 sample count, so the last of it is very expensive to buy. The `denoise` control
 runs an edge-aware bilateral filter over the traced result on its way to the
 canvas, which makes the first few hundred samples usable instead of a
-sandstorm. Its strength eases off as the estimate improves — a fixed filter
-keeps smearing detail long after the noise it was hiding has gone.
+sandstorm. Its strength eases off as the estimate improves — but slowly. An
+earlier version faded it out by 220 samples on the assumption the image was
+converged; measured against a still frame it plainly is not, and a filter that
+has already switched itself off cannot help.
+
+Two things measured at ~460 samples, by median high-frequency deviation over
+the plates (lower is smoother, and the numbers only compare within a fixed
+sample count):
+
+| | noise |
+|---|---|
+| no denoise | 4.48 |
+| denoise, fading out by 220 samples | 3.85 |
+| denoise, long tail | 3.15 |
+| long tail + `filterGlossyFactor` at 1 | 2.65 |
+
+That last one is the surprise: raising the glossy filter barely moves the raw
+number, because the median ignores sparse fireflies — but fireflies are exactly
+what a bilateral filter cannot remove, since it reads them as edges. Take them
+out at the source and the denoiser gets much further. Bounce depth, ambient
+level and roughness made no measurable difference to noise at all.
 
 This is not what Blender does. Blender uses Open Image Denoise, a trained
 network that takes albedo and normal buffers alongside the colour and is far

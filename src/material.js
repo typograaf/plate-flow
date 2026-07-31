@@ -4,13 +4,20 @@ import * as THREE from "three";
  * Surface detail map. The reference plates are cast, not polished — fine
  * scratches and a faint mottle over an otherwise even satin. Used as a
  * roughness map, so a darker pixel is a slightly shinier patch.
+ *
+ * Drawn once at full strength into an off-screen canvas, then composited onto
+ * the live one at whatever strength is asked for. This is high-frequency
+ * variation on a surface lit by a hard key, which is to say it reads as grain —
+ * and unlike sampling noise it never converges away, so it needs to be dialled
+ * rather than rendered out.
  */
-function makeSurfaceTexture() {
+function makeSurfaceTexture(strength) {
   const size = 1024;
-  const c = document.createElement("canvas");
-  c.width = size;
-  c.height = size;
-  const g = c.getContext("2d");
+
+  const source = document.createElement("canvas");
+  source.width = size;
+  source.height = size;
+  const g = source.getContext("2d");
 
   g.fillStyle = "#ffffff";
   g.fillRect(0, 0, size, size);
@@ -44,12 +51,31 @@ function makeSurfaceTexture() {
     g.stroke();
   }
 
-  const tex = new THREE.CanvasTexture(c);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(1.6, 1.6);
-  tex.anisotropy = 8;
-  return tex;
+  const live = document.createElement("canvas");
+  live.width = size;
+  live.height = size;
+  const out = live.getContext("2d");
+
+  const texture = new THREE.CanvasTexture(live);
+  texture.wrapS = THREE.RepeatWrapping;
+  texture.wrapT = THREE.RepeatWrapping;
+  texture.repeat.set(1.6, 1.6);
+  texture.anisotropy = 8;
+
+  const setStrength = (value) => {
+    out.globalAlpha = 1;
+    out.fillStyle = "#ffffff";
+    out.fillRect(0, 0, size, size);
+    if (value > 0.001) {
+      out.globalAlpha = THREE.MathUtils.clamp(value, 0, 1);
+      out.drawImage(source, 0, 0);
+      out.globalAlpha = 1;
+    }
+    texture.needsUpdate = true;
+  };
+
+  setStrength(strength);
+  return { texture, setStrength };
 }
 
 /**
@@ -57,18 +83,19 @@ function makeSurfaceTexture() {
  * hardest case for a rasteriser — nearly all of what you see on a white object
  * in a real studio is light that bounced off its neighbours — so this is the
  * material that gains the most from the path-traced pass.
+ *
+ * No clearcoat, deliberately. It is the obvious way to get a glaze, but
+ * three-gpu-pathtracer shades a clearcoated surface black, and a material that
+ * renders differently in the two passes is worse than a slightly simpler one —
+ * the glaze comes from low roughness and sheen instead.
  */
-export function buildPlateMaterial(color = "#f2f0ec", roughness = 0.3) {
-  const surface = makeSurfaceTexture();
+export function buildPlateMaterial(color = "#f2f0ec", roughness = 0.3, detail = 0.35) {
+  const surface = makeSurfaceTexture(detail);
 
-  // No clearcoat, deliberately. It is the obvious way to get a glaze, but
-  // three-gpu-pathtracer shades a clearcoated surface black, and a material
-  // that renders differently in the two passes is worse than a slightly
-  // simpler one — the glaze comes from low roughness and sheen instead.
-  return new THREE.MeshPhysicalMaterial({
+  const material = new THREE.MeshPhysicalMaterial({
     color: new THREE.Color(color),
     roughness,
-    roughnessMap: surface,
+    roughnessMap: surface.texture,
     metalness: 0,
     ior: 1.5,
     specularIntensity: 1,
@@ -78,4 +105,7 @@ export function buildPlateMaterial(color = "#f2f0ec", roughness = 0.3) {
     envMapIntensity: 1.0,
     side: THREE.FrontSide,
   });
+
+  material.userData.setDetail = surface.setStrength;
+  return material;
 }
