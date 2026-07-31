@@ -160,7 +160,61 @@ body {
   margin-top: 12px;
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 8px;
+  /* the panel is taller than a short window once lighting is in it */
+  max-height: calc(100vh - 96px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.group {
+  margin: 6px 0 0;
+  color: var(--ink-soft);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  font-size: 9px;
+}
+
+.group:first-child {
+  margin-top: 0;
+}
+
+.settings {
+  display: flex;
+  gap: 6px;
+}
+
+.settings input {
+  flex: 1;
+  min-width: 0;
+  font-family: inherit;
+  font-size: 10px;
+  letter-spacing: 0;
+  color: var(--ink);
+  background: transparent;
+  border: 1px solid var(--line);
+  padding: 4px 6px;
+}
+
+.settings input:focus {
+  outline: none;
+  border-color: var(--ink);
+}
+
+.settings button {
+  font-family: inherit;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  color: var(--ink);
+  background: transparent;
+  border: 1px solid var(--line);
+  padding: 4px 8px;
+  cursor: pointer;
+}
+
+.settings button:hover {
+  border-color: var(--ink);
 }
 
 .ctl {

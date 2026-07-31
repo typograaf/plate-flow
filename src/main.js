@@ -13,7 +13,7 @@ import {
   buildBackdrop,
   setBackdropColor,
   buildLights,
-  setLightMode,
+  applyLighting,
   fitLights,
 } from "./environment.js";
 import { buildPlateMaterial } from "./material.js";
@@ -31,6 +31,14 @@ const params = {
   thick: 2.0,
   brush: 3,
   bounce: 0.55,
+  key: 4.2,
+  angle: -125,
+  height: 35,
+  softness: 0.4,
+  warmth: 0.64,
+  ambient: 0.48,
+  exposure: 1.0,
+  trace: 1,
   color: "#f2f0ec",
   bg: "#d9dbdc",
 };
@@ -50,7 +58,6 @@ renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 0.95;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 
 const scene = new THREE.Scene();
@@ -69,7 +76,6 @@ controls.maxPolarAngle = Math.PI - 0.35;
 const env = buildEnvironment(renderer, scene);
 const backdrop = buildBackdrop(scene, params.bg);
 const lights = buildLights(scene);
-setLightMode(lights, "live");
 
 /* Multisampled target: without it the composer resolves the scene at 1x and
    every plate edge crawls. */
@@ -128,7 +134,7 @@ pathTracer.rasterizeSceneCallback = () => composer.render();
 
 const IDLE_MS = 320;
 let mode = "live"; // "live" | "tracing"
-let tracingEnabled = true;
+
 let geoDirty = true; // plate transforms changed since the last BVH build
 let camDirty = true;
 let idleSince = 0;
@@ -189,6 +195,14 @@ new GLTFLoader().load("/plate.glb", (gltf) => {
 });
 
 let fitted = 1; // camera distance that frames the current layout at zoom 1
+const lightCenter = new THREE.Vector3();
+let lightRadius = 1;
+
+/** Push the light panel values into the rig, for whichever renderer is up. */
+function updateLighting() {
+  applyLighting(lights, scene, renderer, params, mode === "tracing" ? "traced" : "live");
+  fitLights(lights, lightCenter, lightRadius, params);
+}
 
 function rebuild(frameCamera = false) {
   computeLayout(params, plateRadius * 2, restPos, restQuat);
@@ -201,7 +215,9 @@ function rebuild(frameCamera = false) {
   for (let i = 0; i < plates.length; i++) plates[i].visible = i < params.count;
 
   const { center, radius, axis, side } = layoutBounds(restPos, params.count, plateRadius);
-  fitLights(lights, center, radius);
+  lightCenter.copy(center);
+  lightRadius = radius;
+  updateLighting();
 
   // keep whatever angle the user has orbited to, but re-fit the distance
   const dir = new THREE.Vector3().subVectors(camera.position, controls.target);
@@ -282,7 +298,7 @@ function markChanged(geometry = true) {
   prepShown = false;
   if (mode === "tracing") {
     mode = "live";
-    setLightMode(lights, "live");
+    updateLighting();
   }
 }
 
@@ -463,53 +479,104 @@ document.getElementById("panelToggle").addEventListener("click", () => {
   panel.dataset.collapsed = String(!collapsed);
 });
 
-/* Every setting lives in the URL hash, so an arrangement you like is a link. */
-const NUMERIC_KEYS = ["count", "spread", "curve", "rise", "tilt", "thick", "brush", "bounce"];
+/*
+ * Every setting — layout, lighting, colours, camera — round-trips through one
+ * string. It goes in the URL hash, in localStorage so a bare reload comes back
+ * as you left it, and in a field in the panel you can copy out and paste back.
+ */
+const NUMERIC_KEYS = [
+  "count",
+  "spread",
+  "curve",
+  "rise",
+  "tilt",
+  "thick",
+  "brush",
+  "bounce",
+  "key",
+  "angle",
+  "height",
+  "softness",
+  "warmth",
+  "ambient",
+  "exposure",
+  "trace",
+];
+const STORE_KEY = "plate-flow:settings";
 
-function readHash() {
-  const hash = new URLSearchParams(window.location.hash.slice(1));
+function serialize() {
+  const out = new URLSearchParams();
+  for (const key of NUMERIC_KEYS) out.set(key, String(params[key]));
+  out.set("color", params.color.replace("#", ""));
+  out.set("bg", params.bg.replace("#", ""));
+  const offset = new THREE.Vector3().subVectors(camera.position, controls.target);
+  const spherical = new THREE.Spherical().setFromVector3(offset);
+  out.set("az", spherical.theta.toFixed(3));
+  out.set("pol", spherical.phi.toFixed(3));
+  out.set("zoom", view.zoom.toFixed(3));
+  return out.toString();
+}
+
+/** Accepts a bare settings string or a whole URL with one on the end. */
+function deserialize(raw) {
+  const text = raw.includes("#") ? raw.slice(raw.indexOf("#") + 1) : raw.trim();
+  if (!text) return false;
+
+  const values = new URLSearchParams(text);
   for (const key of NUMERIC_KEYS) {
-    const raw = hash.get(key);
-    if (raw !== null && Number.isFinite(parseFloat(raw))) params[key] = parseFloat(raw);
+    const value = parseFloat(values.get(key));
+    if (Number.isFinite(value)) params[key] = value;
   }
   for (const key of ["color", "bg"]) {
-    const value = hash.get(key);
+    const value = values.get(key);
     if (value) params[key] = value.startsWith("#") ? value : `#${value}`;
   }
 
-  const az = parseFloat(hash.get("az"));
-  const pol = parseFloat(hash.get("pol"));
+  const az = parseFloat(values.get("az"));
+  const pol = parseFloat(values.get("pol"));
   if (Number.isFinite(az) && Number.isFinite(pol)) {
     view.az = az;
     view.pol = pol;
   }
-  const zoom = parseFloat(hash.get("zoom"));
+  const zoom = parseFloat(values.get("zoom"));
   if (Number.isFinite(zoom)) view.zoom = THREE.MathUtils.clamp(zoom, 0.2, 3);
+  return true;
 }
 
-let hashTimer = 0;
+function readSettings() {
+  let source = window.location.hash.slice(1);
+  if (!source) {
+    try {
+      source = localStorage.getItem(STORE_KEY) || "";
+    } catch {
+      source = "";
+    }
+  }
+  if (source) deserialize(source);
+}
+
+let writeTimer = 0;
 function writeHash() {
-  clearTimeout(hashTimer);
-  hashTimer = setTimeout(() => {
-    const hash = new URLSearchParams();
-    for (const key of NUMERIC_KEYS) hash.set(key, String(params[key]));
-    hash.set("color", params.color.replace("#", ""));
-    hash.set("bg", params.bg.replace("#", ""));
-    const offset = new THREE.Vector3().subVectors(camera.position, controls.target);
-    const spherical = new THREE.Spherical().setFromVector3(offset);
-    hash.set("az", spherical.theta.toFixed(3));
-    hash.set("pol", spherical.phi.toFixed(3));
-    hash.set("zoom", view.zoom.toFixed(3));
-    window.history.replaceState(null, "", `#${hash.toString()}`);
+  clearTimeout(writeTimer);
+  writeTimer = setTimeout(() => {
+    const text = serialize();
+    window.history.replaceState(null, "", `#${text}`);
+    try {
+      localStorage.setItem(STORE_KEY, text);
+    } catch {
+      // private browsing, or storage full — the hash still carries it
+    }
+    // do not fight the user for the field they may be pasting into
+    if (document.activeElement !== settingsField) settingsField.value = text;
   }, 250);
 }
 
-const sliders = [];
+const syncers = [];
 function syncSliders() {
-  for (const sync of sliders) sync();
+  for (const sync of syncers) sync();
 }
 
-function bindSlider(id, key, format, needsRebuild = true) {
+function bindSlider(id, key, format, onChange) {
   const input = document.getElementById(id);
   const out = document.getElementById(`${id}Out`);
   const sync = () => {
@@ -517,34 +584,26 @@ function bindSlider(id, key, format, needsRebuild = true) {
     out.textContent = format(params[key]);
   };
   sync();
-  sliders.push(sync);
+  syncers.push(sync);
   input.addEventListener("input", () => {
     params[key] = parseFloat(input.value);
     out.textContent = format(params[key]);
-    if (needsRebuild) rebuild();
-    else markChanged();
+    onChange();
     updateBrushHud();
     writeHash();
   });
 }
 
-const f2 = (v) => v.toFixed(2);
-readHash();
-bindSlider("count", "count", (v) => String(v));
-bindSlider("spread", "spread", f2);
-bindSlider("curve", "curve", f2);
-bindSlider("rise", "rise", f2);
-bindSlider("tilt", "tilt", (v) => `${v}°`);
-bindSlider("thick", "thick", f2, false);
-bindSlider("brush", "brush", (v) => v.toFixed(1), false);
-bindSlider("bounce", "bounce", f2, false);
-
 function bindColor(id, key, apply) {
   const input = document.getElementById(id);
   const out = document.getElementById(`${id}Out`);
-  input.value = params[key];
-  out.textContent = params[key];
-  apply(params[key]);
+  const sync = () => {
+    input.value = params[key];
+    out.textContent = params[key];
+    apply(params[key]);
+  };
+  sync();
+  syncers.push(sync);
   input.addEventListener("input", () => {
     params[key] = input.value;
     out.textContent = input.value;
@@ -564,18 +623,86 @@ function applyTheme(value) {
   document.body.dataset.theme = luminance < 0.16 ? "dark" : "light";
 }
 
+const settingsField = document.getElementById("settings");
+const f2 = (v) => v.toFixed(2);
+
+readSettings();
+
+// form
+bindSlider("count", "count", (v) => String(v), () => rebuild());
+bindSlider("spread", "spread", f2, () => rebuild());
+bindSlider("curve", "curve", f2, () => rebuild());
+bindSlider("rise", "rise", f2, () => rebuild());
+bindSlider("tilt", "tilt", (v) => `${v}°`, () => rebuild());
+bindSlider("thick", "thick", f2, () => markChanged());
+// motion
+bindSlider("brush", "brush", (v) => v.toFixed(1), () => markChanged());
+bindSlider("bounce", "bounce", f2, () => markChanged());
+// light
+const relight = () => {
+  updateLighting();
+  markChanged(false);
+};
+bindSlider("key", "key", f2, relight);
+bindSlider("angle", "angle", (v) => `${v}°`, relight);
+bindSlider("height", "height", (v) => `${v}°`, relight);
+bindSlider("softness", "softness", f2, relight);
+bindSlider("warmth", "warmth", f2, relight);
+bindSlider("ambient", "ambient", f2, relight);
+bindSlider("exposure", "exposure", f2, relight);
+// colour
 bindColor("color", "color", (value) => material.color.set(value));
 bindColor("bg", "bg", (value) => {
   setBackdropColor(backdrop, value);
   applyTheme(value);
 });
 
+/** Take a pasted settings string and put the whole scene back where it was. */
+function applySettings(raw) {
+  if (!deserialize(raw)) return;
+  syncSliders();
+  updateBrushHud();
+  rebuild(true);
+  writeHash();
+}
+
+settingsField.value = serialize();
+settingsField.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    applySettings(settingsField.value);
+    settingsField.blur();
+  }
+});
+settingsField.addEventListener("change", () => applySettings(settingsField.value));
+settingsField.addEventListener("focus", () => settingsField.select());
+
+document.getElementById("copySettings").addEventListener("click", async (e) => {
+  const button = e.currentTarget;
+  const text = `${window.location.origin}${window.location.pathname}#${serialize()}`;
+  try {
+    await navigator.clipboard.writeText(text);
+    button.textContent = "copied";
+  } catch {
+    // clipboard blocked (insecure origin, or denied) — fall back to selecting
+    settingsField.focus();
+    settingsField.select();
+    button.textContent = "select + copy";
+  }
+  setTimeout(() => (button.textContent = "copy"), 1400);
+});
+
 const traceToggle = document.getElementById("trace");
-traceToggle.checked = tracingEnabled;
+const syncTrace = () => {
+  traceToggle.checked = params.trace >= 0.5;
+};
+syncTrace();
+syncers.push(syncTrace);
 traceToggle.addEventListener("change", () => {
-  tracingEnabled = traceToggle.checked;
+  params.trace = traceToggle.checked ? 1 : 0;
   markChanged();
-  if (!tracingEnabled) setStatus("live");
+  if (!traceToggle.checked) setStatus("live");
+  writeHash();
 });
 
 updateBrushHud();
@@ -602,7 +729,8 @@ function settled() {
 
 /** Hand the current, now-static scene to the path tracer. */
 function startTracing() {
-  setLightMode(lights, "traced");
+  mode = "tracing";
+  updateLighting();
 
   // the tracer wants the raw equirect environment; the raster path wants the
   // PMREM-filtered one, so swap around the handover and put it straight back
@@ -611,13 +739,13 @@ function startTracing() {
     pathTracer.setScene(scene, camera);
   } else {
     pathTracer.updateLights();
+    pathTracer.updateEnvironment();
     pathTracer.updateCamera();
   }
   scene.environment = env.filtered;
 
   geoDirty = false;
   camDirty = false;
-  mode = "tracing";
   prepShown = false;
 }
 
@@ -675,7 +803,7 @@ function animate() {
     setStatus(`path traced · ${Math.round(pathTracer.samples)} samples`);
   } else {
     composer.render();
-    if (tracingEnabled && plates.length && idleSince && now - idleSince > IDLE_MS) {
+    if (params.trace >= 0.5 && plates.length && idleSince && now - idleSince > IDLE_MS) {
       // show the notice on one frame, build the BVH on the next, so the
       // pause is explained rather than silent
       if (!prepShown) {
@@ -685,7 +813,7 @@ function animate() {
         startTracing();
       }
     } else {
-      setStatus(tracingEnabled ? "live" : "live · path tracing off");
+      setStatus(params.trace >= 0.5 ? "live" : "live · path tracing off");
     }
   }
 

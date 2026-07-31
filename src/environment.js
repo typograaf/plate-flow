@@ -98,18 +98,12 @@ export function setBackdropColor(texture, color) {
   texture.update();
 }
 
-const KEY_DIR = new THREE.Vector3(-0.62, 0.66, 0.42).normalize();
-const FILL_DIR = new THREE.Vector3(0.7, 0.15, -0.6).normalize();
-const BOUNCE_DIR = new THREE.Vector3(0.25, -0.75, 0.6).normalize();
-
 export function buildLights(scene) {
   RectAreaLightUniformsLib.init();
 
   const key = new THREE.DirectionalLight(0xfff3e4, 3.4);
   key.castShadow = true;
   key.shadow.mapSize.set(4096, 4096);
-  key.shadow.radius = 11;
-  key.shadow.blurSamples = 24;
   key.shadow.bias = -0.0003;
   key.shadow.normalBias = 0.025;
   scene.add(key);
@@ -130,8 +124,13 @@ export function buildLights(scene) {
   return { softbox, key, fill, bounce, ambient };
 }
 
+const COOL = new THREE.Color("#cfe2ff");
+const WARM = new THREE.Color("#ffcb92");
+const keyColor = new THREE.Color();
+
 /**
- * The two renderers need different light rigs for the same look.
+ * One set of light controls drives two renderers, which need different rigs to
+ * land on the same look.
  *
  * Rasterising: the shadow-casting directional light has to dominate, since an
  * area light doing most of the work leaves the image flat and shadowless, and
@@ -141,29 +140,55 @@ export function buildLights(scene) {
  * on their own, and light genuinely bounces between the plates — so the fakes
  * come off and the hard key drops right back, or everything doubles up.
  */
-export function setLightMode(lights, mode) {
+export function applyLighting(lights, scene, renderer, params, mode) {
   const traced = mode === "traced";
-  lights.key.intensity = traced ? 1.1 : 3.4;
-  lights.softbox.intensity = traced ? 3.2 : 1.5;
-  lights.fill.intensity = traced ? 0.0 : 0.22;
-  lights.bounce.intensity = traced ? 0.0 : 0.35;
-  lights.ambient.intensity = traced ? 0.0 : 0.1;
+  keyColor.lerpColors(COOL, WARM, THREE.MathUtils.clamp(params.warmth, 0, 1));
+
+  lights.key.color.copy(keyColor);
+  lights.key.intensity = params.key * (traced ? 0.32 : 1);
+  lights.softbox.color.copy(keyColor);
+  lights.softbox.intensity = params.key * (traced ? 0.94 : 0.44);
+
+  // fill and bounce are raster-only stand-ins for light the tracer computes
+  lights.fill.intensity = traced ? 0 : 0.16 + params.ambient * 0.1;
+  lights.bounce.intensity = traced ? 0 : params.ambient * 0.28;
+  lights.ambient.intensity = traced ? 0 : params.ambient * 0.09;
+
+  scene.environmentIntensity = params.ambient;
+  renderer.toneMappingExposure = params.exposure;
+
+  // one softness control: a broader source and a wider shadow blur together
+  lights.key.shadow.radius = 1 + params.softness * 22;
+  lights.key.shadow.blurSamples = 24;
+}
+
+const keyDir = new THREE.Vector3();
+const FILL_DIR = new THREE.Vector3(0.7, 0.15, -0.6).normalize();
+const BOUNCE_DIR = new THREE.Vector3(0.25, -0.75, 0.6).normalize();
+
+/** Key direction from the panel's azimuth and elevation, in degrees. */
+export function keyDirection(params) {
+  const az = THREE.MathUtils.degToRad(params.angle);
+  const el = THREE.MathUtils.degToRad(params.height);
+  return keyDir.set(Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el));
 }
 
 /**
  * The sequence can be tens of units long, so the lights and the shadow frustum
- * have to be refitted whenever the layout changes, or the far half of the row
- * falls outside the shadow map.
+ * have to be refitted whenever the layout or the key direction changes, or the
+ * far half of the row falls outside the shadow map.
  */
-export function fitLights(lights, center, radius) {
+export function fitLights(lights, center, radius, params) {
   const distance = radius * 2.2 + 6;
+  const dir = keyDirection(params);
 
-  lights.softbox.width = radius * 1.5;
-  lights.softbox.height = radius * 1.5;
-  lights.softbox.position.copy(center).addScaledVector(KEY_DIR, distance * 0.7);
+  const size = radius * (0.5 + params.softness * 2.4);
+  lights.softbox.width = size;
+  lights.softbox.height = size;
+  lights.softbox.position.copy(center).addScaledVector(dir, distance * 0.7);
   lights.softbox.lookAt(center);
 
-  lights.key.position.copy(center).addScaledVector(KEY_DIR, distance);
+  lights.key.position.copy(center).addScaledVector(dir, distance);
   lights.key.target.position.copy(center);
   lights.key.target.updateMatrixWorld();
 

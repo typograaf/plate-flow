@@ -34,6 +34,7 @@
     <aside class="panel" id="panel">
       <button class="panel-toggle" id="panelToggle" aria-expanded="true">controls</button>
       <div class="panel-body" id="panelBody">
+        <p class="group">form</p>
         <label class="ctl">
           <span>plates</span>
           <input type="range" id="count" min="8" max="96" step="1" value="20" />
@@ -64,6 +65,8 @@
           <input type="range" id="thick" min="0.4" max="4" step="0.05" value="2.0" />
           <output id="thickOut">2.00</output>
         </label>
+
+        <p class="group">motion</p>
         <label class="ctl">
           <span>brush</span>
           <input type="range" id="brush" min="0" max="16" step="0.5" value="3" />
@@ -74,6 +77,45 @@
           <input type="range" id="bounce" min="0" max="1" step="0.01" value="0.55" />
           <output id="bounceOut">0.55</output>
         </label>
+
+        <p class="group">light</p>
+        <label class="ctl">
+          <span>key</span>
+          <input type="range" id="key" min="0" max="8" step="0.05" value="4.2" />
+          <output id="keyOut">4.20</output>
+        </label>
+        <label class="ctl">
+          <span>angle</span>
+          <input type="range" id="angle" min="-180" max="180" step="1" value="-125" />
+          <output id="angleOut">-125&deg;</output>
+        </label>
+        <label class="ctl">
+          <span>height</span>
+          <input type="range" id="height" min="-20" max="85" step="1" value="35" />
+          <output id="heightOut">35&deg;</output>
+        </label>
+        <label class="ctl">
+          <span>softness</span>
+          <input type="range" id="softness" min="0" max="1" step="0.01" value="0.4" />
+          <output id="softnessOut">0.40</output>
+        </label>
+        <label class="ctl">
+          <span>warmth</span>
+          <input type="range" id="warmth" min="0" max="1" step="0.01" value="0.64" />
+          <output id="warmthOut">0.64</output>
+        </label>
+        <label class="ctl">
+          <span>ambient</span>
+          <input type="range" id="ambient" min="0" max="2" step="0.01" value="0.48" />
+          <output id="ambientOut">0.48</output>
+        </label>
+        <label class="ctl">
+          <span>exposure</span>
+          <input type="range" id="exposure" min="0.2" max="2" step="0.01" value="1" />
+          <output id="exposureOut">1.00</output>
+        </label>
+
+        <p class="group">colour</p>
         <label class="ctl ctl-color">
           <span>plates</span>
           <input type="color" id="color" value="#f2f0ec" />
@@ -89,6 +131,18 @@
           <input type="checkbox" id="trace" checked />
           <output for="trace">when idle</output>
         </label>
+
+        <p class="group">settings</p>
+        <div class="settings">
+          <input
+            type="text"
+            id="settings"
+            spellcheck="false"
+            aria-label="settings string"
+            title="Copy this to keep the current setup, or paste one in and press enter"
+          />
+          <button type="button" id="copySettings">copy</button>
+        </div>
       </div>
     </aside>
 

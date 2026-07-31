@@ -36,12 +36,32 @@ the damping ratio, from a dead-stop settle to a loose overshoot.
 | `thickness` | scales the plate through its own axis |
 | `brush` | how far the wave reaches either side of the dragged plate |
 | `bounce` | spring damping, 0 = critically damped, 1 = springy |
+| `key` | key light intensity |
+| `angle` | where the key sits around the scene, in degrees |
+| `height` | how high the key sits, in degrees |
+| `softness` | source size and shadow blur together |
+| `warmth` | key colour, cool blue through warm amber |
+| `ambient` | how much the environment fills the shadows |
+| `exposure` | tone-mapping exposure |
 | `plates` (colour) | plate base colour |
 | `backdrop` | background colour; the interface flips to light-on-dark when it gets dark |
 | `trace` | path-trace once nothing has moved for a moment |
 
-Every setting, plus the brush size and camera angle, lives in the URL hash — an
-arrangement you like is just a link.
+## Settings
+
+Everything above, plus the camera angle and zoom, round-trips through one
+string. It lives in three places at once:
+
+- the **URL hash**, so an arrangement you like is a link
+- **localStorage**, so a bare reload comes back the way you left it
+- the **settings field** at the bottom of the panel — `copy` puts the full URL
+  on the clipboard, and pasting a string (or a whole URL) into the field and
+  pressing enter puts the scene back, camera included
+
+The default lighting aims at the reference the tool was built from: a warm key
+behind and to the left at about 35°, which is what puts a bright edge on every
+plate and drops a shadow across the one behind it, with the ambient held low so
+those separations stay dark.
 
 ## How it is put together
 
