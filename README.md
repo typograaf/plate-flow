@@ -51,6 +51,11 @@ the damping ratio, from a dead-stop settle to a loose overshoot.
 | `exposure` | tone-mapping exposure |
 | `bounces` | light bounces the tracer follows; fewer converges faster |
 | `denoise` | edge-aware filter over the traced image |
+| `lines` | off, lines only, or lines over the render |
+| `width` | line thickness, in pixels of the render |
+| `edges` | silhouette sensitivity — where a surface ends |
+| `creases` | crease sensitivity — where a surface folds |
+| `ink` | line colour |
 | `plates` (colour) | plate base colour |
 | `roughness` | surface finish, from near-mirror to fully matte |
 | `detail` | strength of the cast-surface scratches and mottle |
@@ -102,6 +107,33 @@ theoretical 2x and 3x reduction — so 2x oversampling is worth roughly four
 times the samples, and 3x about nine times. `render` becomes `cancel` while it
 works, and interaction is frozen so nothing moves under it. The oversample is
 clamped to the driver's texture limit.
+
+## Lines
+
+Outlines are not a shading problem, so the line pass does not touch the lit
+render. The scene is drawn once more with a normal material into a target that
+also keeps its depth, and the lines are found afterwards in those two buffers: a
+jump in depth is a silhouette, a turn in the normal is a crease. Doing it in
+screen space rather than from the geometry is what makes silhouettes come out
+view-dependent and correct — the outline of a curled sheet is not an edge that
+exists anywhere in its mesh.
+
+Two things the first version got wrong, both worth keeping in mind if the
+thresholds are ever retuned:
+
+- **Scale.** The interesting depth jumps span orders of magnitude, from the step
+  between two overlapping sheets to the drop to the background. Answering them
+  linearly either loses every interior line or floods the frame, so the test is
+  relative to the distance at that pixel and shaped by a knee.
+- **A knee, not a slope.** An edge is a discontinuity. A smoothly curved surface
+  has a depth gradient and a turning normal at every pixel, so responding in
+  proportion paints the whole object grey instead of drawing its edges. The
+  depth threshold also opens up on surfaces seen close to edge-on, where depth
+  changes fast across a pixel for reasons that have nothing to do with an edge —
+  the view-space normal pays for that.
+
+Lines export like anything else, and `lines only` with `alpha` gives line art on
+a transparent background, antialiased by the oversample.
 
 ## Settings
 

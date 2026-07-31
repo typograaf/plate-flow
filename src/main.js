@@ -21,6 +21,7 @@ import {
 import { buildPlateMaterial } from "./material.js";
 import { computeLayout, layoutBounds, defaultView } from "./layout.js";
 import { plateShape, paperShape } from "./shapes.js";
+import { LinePass } from "./lines.js";
 
 const MAX_PLATES = 96;
 const UP = new THREE.Vector3(0, 1, 0);
@@ -54,6 +55,11 @@ const params = {
   shots: 1500,
   alpha: 1,
   engine: 0, // 0 path traced, 1 raster
+  lines: 0, // 0 off, 1 lines only, 2 lines over the render
+  lineWidth: 1,
+  edges: 0.5,
+  creases: 0.6,
+  ink: "#141a1e",
   trace: 1,
   color: "#f2f0ec",
   bg: "#d9dbdc",
@@ -235,6 +241,21 @@ pathTracer.renderToCanvasCallback = (target, r, quad) => {
   r.autoClear = autoClear;
 };
 
+const linePass = new LinePass();
+
+/** Lines replace the frame when they are the whole picture, else they go over it. */
+function drawLines() {
+  linePass.render(renderer, scene, camera, {
+    onlyLines: Math.round(params.lines) === 1,
+    transparent: exporting && params.alpha >= 0.5,
+    thickness: params.lineWidth,
+    depth: params.edges,
+    normal: params.creases,
+    lineColor: params.ink,
+    bgColor: params.bg,
+  });
+}
+
 const IDLE_MS = 320;
 let mode = "live"; // "live" | "tracing"
 
@@ -242,6 +263,10 @@ let geoDirty = true; // plate transforms changed since the last BVH build
 let camDirty = true;
 let idleSince = 0;
 let buildToken = 0;
+/* Declared up here with the rest of the render state: markChanged reads it, and
+   control bindings run their callbacks while wiring up, before the export
+   section below has been evaluated. */
+let exporting = false;
 
 // ------------------------------------------------------------------ plates --
 
@@ -668,6 +693,10 @@ const NUMERIC_KEYS = [
   "shots",
   "alpha",
   "engine",
+  "lines",
+  "lineWidth",
+  "edges",
+  "creases",
   "trace",
 ];
 const STORE_KEY = "plate-flow:settings";
@@ -677,6 +706,7 @@ function serialize() {
   for (const key of NUMERIC_KEYS) out.set(key, String(params[key]));
   out.set("color", params.color.replace("#", ""));
   out.set("bg", params.bg.replace("#", ""));
+  out.set("ink", params.ink.replace("#", ""));
   // `offset` here is the module-level displacement array; the camera vector
   // needs its own name
   const viewOffset = new THREE.Vector3().subVectors(camera.position, controls.target);
@@ -698,7 +728,7 @@ function deserialize(raw) {
     const value = parseFloat(values.get(key));
     if (Number.isFinite(value)) params[key] = value;
   }
-  for (const key of ["color", "bg"]) {
+  for (const key of ["color", "bg", "ink"]) {
     const value = values.get(key);
     if (value) params[key] = value.startsWith("#") ? value : `#${value}`;
   }
@@ -855,6 +885,21 @@ bindSlider("curl", "curl", f2, () => {
 });
 bindSlider("twist", "twist", (v) => `${Math.round(v)}°`, () => rebuild());
 
+const linesSelect = document.getElementById("lines");
+const syncLines = () => {
+  linesSelect.value = String(Math.round(params.lines));
+};
+syncLines();
+syncers.push(syncLines);
+linesSelect.addEventListener("change", () => {
+  params.lines = parseFloat(linesSelect.value);
+  markChanged(false);
+  writeHash();
+});
+bindSlider("lineWidth", "lineWidth", f2, () => markChanged(false));
+bindSlider("edges", "edges", f2, () => markChanged(false));
+bindSlider("creases", "creases", f2, () => markChanged(false));
+
 const engineSelect = document.getElementById("engine");
 const syncEngine = () => {
   engineSelect.value = params.engine >= 0.5 ? "1" : "0";
@@ -899,6 +944,7 @@ bindSlider("detail", "detail", f2, () => {
 material.roughness = params.roughness;
 material.userData.setDetail(params.detail);
 bindColor("color", "color", (value) => material.color.set(value));
+bindColor("ink", "ink", () => {}); // read at draw time; bindColor marks the change
 bindColor("bg", "bg", (value) => {
   setBackdropColor(backdrop, value);
   applyTheme(value);
@@ -983,7 +1029,6 @@ controls.addEventListener("end", writeHash);
  * a strong noise reducer, since it averages several independent estimates into
  * every output pixel.
  */
-let exporting = false;
 let exportCancel = false;
 let exportSamples = 0;
 let exportRestore = null;
@@ -1037,6 +1082,7 @@ async function beginExport() {
   renderer.setPixelRatio(1);
   renderer.setSize(w, h, false);
   composer.setSize(w, h);
+  linePass.setSize(w, h);
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
   pathTracer.renderScale = 1;
@@ -1057,7 +1103,7 @@ async function beginExport() {
   }
 
   exportButton.textContent = "cancel";
-  const traced = params.engine < 0.5;
+  const traced = params.engine < 0.5 && Math.round(params.lines) !== 1;
   exportLabel = `${outW}x${outH}${over > 1 ? ` @${over}x` : ""}${
     params.alpha >= 0.5 ? " alpha" : ""
   }`;
@@ -1261,19 +1307,31 @@ function animate() {
       const done = Math.round(pathTracer.samples);
       setStatus(`rendering ${exportLabel} · ${done}/${exportSamples} samples`);
       if (exportCancel) finishExport(false);
-      else if (done >= exportSamples) finishExport(true);
+      else if (done >= exportSamples) {
+        if (params.lines >= 0.5) drawLines();
+        finishExport(true);
+      }
     } else {
       composer.render();
+      if (params.lines >= 0.5) drawLines();
       finishExport(!exportCancel);
     }
   } else if (mode === "tracing" && tracerReady) {
     pathTracer.renderSample();
+    if (params.lines >= 0.5) drawLines();
     setStatus(`path traced · ${Math.round(pathTracer.samples)} samples`);
   } else {
     composer.render();
+    if (params.lines >= 0.5) drawLines();
     if (building) {
       setStatus("preparing path trace");
-    } else if (params.trace >= 0.5 && plates.length && idleSince && now - idleSince > IDLE_MS) {
+    } else if (
+      params.trace >= 0.5 &&
+      Math.round(params.lines) !== 1 && // nothing to trace for: lines replace it
+      plates.length &&
+      idleSince &&
+      now - idleSince > IDLE_MS
+    ) {
       startTracing();
     } else {
       setStatus(params.trace >= 0.5 ? "live" : "live · path tracing off");
@@ -1311,6 +1369,7 @@ function onResize() {
   camera.updateProjectionMatrix();
   renderer.setSize(width, height, false);
   composer.setSize(width, height);
+  linePass.setSize(width, height);
   pathTracer.updateCamera();
   markChanged(false);
 }

@@ -174,6 +174,36 @@
           <output for="trace">when idle</output>
         </label>
 
+        <p class="group">lines</p>
+        <label class="ctl ctl-select">
+          <span>lines</span>
+          <select id="lines">
+            <option value="0">off</option>
+            <option value="1">lines only</option>
+            <option value="2">over render</option>
+          </select>
+        </label>
+        <label class="ctl">
+          <span>width</span>
+          <input type="range" id="lineWidth" min="0.5" max="4" step="0.1" value="1" />
+          <output id="lineWidthOut">1.00</output>
+        </label>
+        <label class="ctl">
+          <span>edges</span>
+          <input type="range" id="edges" min="0" max="3" step="0.02" value="0.5" />
+          <output id="edgesOut">0.50</output>
+        </label>
+        <label class="ctl">
+          <span>creases</span>
+          <input type="range" id="creases" min="0" max="3" step="0.05" value="0.6" />
+          <output id="creasesOut">0.60</output>
+        </label>
+        <label class="ctl ctl-color">
+          <span>ink</span>
+          <input type="color" id="ink" value="#141a1e" />
+          <output id="inkOut">#141a1e</output>
+        </label>
+
         <p class="group">frame</p>
         <label class="ctl ctl-select">
           <span>aspect</span>
