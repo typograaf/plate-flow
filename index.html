@@ -35,8 +35,15 @@
       <button class="panel-toggle" id="panelToggle" aria-expanded="true">controls</button>
       <div class="panel-body" id="panelBody">
         <p class="group">form</p>
+        <label class="ctl ctl-select">
+          <span>object</span>
+          <select id="shape">
+            <option value="0">plate</option>
+            <option value="1">paper</option>
+          </select>
+        </label>
         <label class="ctl">
-          <span>plates</span>
+          <span>count</span>
           <input type="range" id="count" min="8" max="96" step="1" value="20" />
           <output id="countOut">20</output>
         </label>
@@ -77,6 +84,9 @@
           <input type="range" id="bounce" min="0" max="1" step="0.01" value="0.55" />
           <output id="bounceOut">0.55</output>
         </label>
+        <div class="settings">
+          <button type="button" id="resetOffsets">reset positions</button>
+        </div>
 
         <p class="group">light</p>
         <label class="ctl">

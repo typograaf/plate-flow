@@ -20,11 +20,13 @@ import {
 } from "./environment.js";
 import { buildPlateMaterial } from "./material.js";
 import { computeLayout, layoutBounds, defaultView } from "./layout.js";
+import { plateShape, sheetShape } from "./shapes.js";
 
 const MAX_PLATES = 96;
 const UP = new THREE.Vector3(0, 1, 0);
 
 const params = {
+  shape: 0, // 0 plate, 1 paper
   count: 20,
   spread: 0.42,
   curve: 0.06,
@@ -59,6 +61,9 @@ const BRUSH_MAX = 16;
 
 /* Camera state carried in the URL, if the link had any. */
 const view = { az: null, pol: null, zoom: 1 };
+/* Where the camera has been panned to, relative to the layout centre. Kept
+   separately or a rebuild would snap the framing back to the middle. */
+const panOffset = new THREE.Vector3();
 
 // ---------------------------------------------------------------- renderer --
 
@@ -84,7 +89,11 @@ camera.position.set(1.5, 3.4, 10.5);
 const controls = new OrbitControls(camera, canvas);
 controls.enableDamping = true;
 controls.dampingFactor = 0.075;
-controls.enablePan = false;
+/* Panning is on, and OrbitControls already pans on shift-drag or right-drag of
+   its own accord — remapping the left button to PAN on shift only inverts that,
+   because it applies the same modifier again on top. */
+controls.enablePan = true;
+controls.screenSpacePanning = true;
 controls.rotateSpeed = 0.55;
 controls.zoomSpeed = 0.8;
 controls.minPolarAngle = 0.25;
@@ -241,6 +250,9 @@ const livePos = Array.from({ length: MAX_PLATES }, () => new THREE.Vector3());
 const lift = new Float32Array(MAX_PLATES);
 const liftVel = new Float32Array(MAX_PLATES);
 const target = new Float32Array(MAX_PLATES);
+/* Where each plate has been left. A drag adds to this and stays there, so the
+   sequence can be sculpted rather than only poked. */
+const offset = new Float32Array(MAX_PLATES);
 
 /* Separate meshes rather than one InstancedMesh: the BVH the path tracer
    builds does not expand instances, and 96 draw calls cost nothing here. */
@@ -248,7 +260,8 @@ const plateGroup = new THREE.Group();
 scene.add(plateGroup);
 const plates = [];
 
-let plateRadius = 1.07;
+const shapes = {};
+let shape = { geometry: null, radiusX: 1.07, radiusZ: 1.07, round: true };
 let hovered = -1;
 
 const tmpQuat = new THREE.Quaternion();
@@ -265,16 +278,12 @@ new GLTFLoader().load("/plate.glb", (gltf) => {
   });
   if (!geometry) return;
 
-  geometry.center();
-  geometry.computeBoundingBox();
-  plateRadius =
-    Math.max(
-      geometry.boundingBox.max.x - geometry.boundingBox.min.x,
-      geometry.boundingBox.max.z - geometry.boundingBox.min.z
-    ) / 2;
+  shapes.plate = plateShape(geometry);
+  shapes.paper = sheetShape();
+  shape = params.shape >= 0.5 ? shapes.paper : shapes.plate;
 
   for (let i = 0; i < MAX_PLATES; i++) {
-    const mesh = new THREE.Mesh(geometry, material);
+    const mesh = new THREE.Mesh(shape.geometry, material);
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     mesh.visible = i < params.count;
@@ -284,6 +293,14 @@ new GLTFLoader().load("/plate.glb", (gltf) => {
 
   rebuild(true);
 });
+
+/** Swap the object the sequence is built from, keeping the arrangement. */
+function setShape() {
+  if (!shapes.plate) return;
+  shape = params.shape >= 0.5 ? shapes.paper : shapes.plate;
+  for (const mesh of plates) mesh.geometry = shape.geometry;
+  rebuild();
+}
 
 let fitted = 1; // camera distance that frames the current layout at zoom 1
 const lightCenter = new THREE.Vector3();
@@ -297,16 +314,21 @@ function updateLighting() {
 }
 
 function rebuild(frameCamera = false) {
-  computeLayout(params, plateRadius * 2, restPos, restQuat);
+  computeLayout(params, shape.radiusX * 2, restPos, restQuat);
   for (let i = 0; i < params.count; i++) livePos[i].copy(restPos[i]);
   // plates dropped by a lower count must not come back still displaced
   for (let i = params.count; i < MAX_PLATES; i++) {
     lift[i] = 0;
     liftVel[i] = 0;
+    offset[i] = 0;
   }
   for (let i = 0; i < plates.length; i++) plates[i].visible = i < params.count;
 
-  const { center, radius, axis, side } = layoutBounds(restPos, params.count, plateRadius);
+  const { center, radius, axis, side } = layoutBounds(
+    restPos,
+    params.count,
+    Math.max(shape.radiusX, shape.radiusZ)
+  );
   lightCenter.copy(center);
   lightRadius = radius;
   updateLighting();
@@ -326,9 +348,9 @@ function rebuild(frameCamera = false) {
   controls.minDistance = fitted * 0.22;
   controls.maxDistance = fitted * 2.6;
 
-  controls.target.copy(center);
+  controls.target.copy(center).add(panOffset);
   camera.position
-    .copy(center)
+    .copy(controls.target)
     .addScaledVector(
       dir,
       THREE.MathUtils.clamp(fitted * view.zoom, controls.minDistance, controls.maxDistance)
@@ -357,8 +379,9 @@ function fitDistance(dir, center) {
   if (fitRight.lengthSq() < 1e-6) fitRight.set(1, 0, 0);
   fitUp.crossVectors(dir, fitRight).normalize();
 
-  const r = plateRadius * 1.8;
-  let distance = plateRadius * 4;
+  const extent = Math.max(shape.radiusX, shape.radiusZ);
+  const r = extent * 1.8;
+  let distance = extent * 4;
 
   for (let i = 0; i < params.count; i++) {
     fitRel.subVectors(restPos[i], center);
@@ -426,15 +449,16 @@ function dragOffset(index) {
 }
 
 canvas.addEventListener("pointerdown", (e) => {
-  if (e.button !== 0 || exporting) return;
+  // shift is the camera: let OrbitControls take the drag and pan with it
+  if (e.button !== 0 || exporting || e.shiftKey) return;
   setPointer(e);
   const index = pickPlate();
   markChanged();
   if (index < 0) return; // empty space: let OrbitControls take the drag
 
   dragIndex = index;
-  dragAmount = lift[index];
-  dragGrab = dragOffset(index) - dragAmount;
+  dragAmount = 0;
+  dragGrab = dragOffset(index);
   controls.enabled = false;
   canvas.setPointerCapture(e.pointerId);
   canvas.style.cursor = "grabbing";
@@ -445,14 +469,18 @@ canvas.addEventListener("pointermove", (e) => {
   if (dragIndex < 0) return;
   dragAmount = THREE.MathUtils.clamp(
     dragOffset(dragIndex) - dragGrab,
-    -plateRadius * 6,
-    plateRadius * 10
+    -shape.radiusX * 8,
+    shape.radiusX * 12
   );
   markChanged();
 });
 
 function endDrag(e) {
   if (dragIndex < 0) return;
+  // commit the wave, so releasing leaves the plates where they were pulled
+  for (let i = 0; i < params.count; i++) {
+    offset[i] += brushWeight(Math.abs(i - dragIndex)) * dragAmount;
+  }
   dragIndex = -1;
   dragAmount = 0;
   controls.enabled = true;
@@ -513,13 +541,13 @@ function pickPlate() {
     pickEdgeX
       .copy(PLATE_X)
       .applyQuaternion(restQuat[i])
-      .multiplyScalar(plateRadius)
+      .multiplyScalar(shape.radiusX)
       .add(livePos[i])
       .project(camera);
     pickEdgeZ
       .copy(PLATE_Z)
       .applyQuaternion(restQuat[i])
-      .multiplyScalar(plateRadius)
+      .multiplyScalar(shape.radiusZ)
       .add(livePos[i])
       .project(camera);
 
@@ -535,7 +563,12 @@ function pickPlate() {
     const dy = pointer.y - pickCenter.y;
     const alpha = (dx * vy - dy * vx) / det;
     const beta = (ux * dy - uy * dx) / det;
-    if (alpha * alpha + beta * beta > 1) continue;
+    // a disc projects to an ellipse, a sheet to a parallelogram — same basis,
+    // different test
+    const inside = shape.round
+      ? alpha * alpha + beta * beta <= 1
+      : Math.abs(alpha) <= 1 && Math.abs(beta) <= 1;
+    if (!inside) continue;
 
     if (pickCenter.z < bestDepth) {
       bestDepth = pickCenter.z;
@@ -581,6 +614,7 @@ document.getElementById("panelToggle").addEventListener("click", () => {
  * as you left it, and in a field in the panel you can copy out and paste back.
  */
 const NUMERIC_KEYS = [
+  "shape",
   "count",
   "spread",
   "curve",
@@ -614,11 +648,14 @@ function serialize() {
   for (const key of NUMERIC_KEYS) out.set(key, String(params[key]));
   out.set("color", params.color.replace("#", ""));
   out.set("bg", params.bg.replace("#", ""));
-  const offset = new THREE.Vector3().subVectors(camera.position, controls.target);
-  const spherical = new THREE.Spherical().setFromVector3(offset);
+  // `offset` here is the module-level displacement array; the camera vector
+  // needs its own name
+  const viewOffset = new THREE.Vector3().subVectors(camera.position, controls.target);
+  const spherical = new THREE.Spherical().setFromVector3(viewOffset);
   out.set("az", spherical.theta.toFixed(3));
   out.set("pol", spherical.phi.toFixed(3));
   out.set("zoom", view.zoom.toFixed(3));
+  out.set("pan", `${panOffset.x.toFixed(3)},${panOffset.y.toFixed(3)},${panOffset.z.toFixed(3)}`);
   return out.toString();
 }
 
@@ -645,6 +682,8 @@ function deserialize(raw) {
   }
   const zoom = parseFloat(values.get("zoom"));
   if (Number.isFinite(zoom)) view.zoom = THREE.MathUtils.clamp(zoom, 0.2, 3);
+  const pan = (values.get("pan") || "").split(",").map(Number);
+  if (pan.length === 3 && pan.every(Number.isFinite)) panOffset.set(pan[0], pan[1], pan[2]);
   return true;
 }
 
@@ -766,6 +805,18 @@ bindSlider("roughness", "roughness", f2, () => {
 bindSlider("width", "width", (v) => String(Math.round(v)), () => {});
 bindSlider("over", "over", (v) => `${Math.round(v)}x`, () => {});
 
+const shapeSelect = document.getElementById("shape");
+const syncShape = () => {
+  shapeSelect.value = params.shape >= 0.5 ? "1" : "0";
+};
+syncShape();
+syncers.push(syncShape);
+shapeSelect.addEventListener("change", () => {
+  params.shape = parseFloat(shapeSelect.value);
+  setShape();
+  writeHash();
+});
+
 const aspectSelect = document.getElementById("aspect");
 const syncAspect = () => {
   const match = Array.from(aspectSelect.options).find(
@@ -816,6 +867,7 @@ function applySettings(raw) {
   material.roughness = params.roughness;
   material.userData.setDetail(params.detail);
   syncSliders();
+  setShape();
   onResize();
   updateBrushHud();
   rebuild(true);
@@ -867,6 +919,7 @@ controls.addEventListener("change", () => {
   // track the user's zoom as a multiple of the framing distance, so changing
   // the arrangement refits without throwing away how far in they had come
   view.zoom = THREE.MathUtils.clamp(camera.position.distanceTo(controls.target) / fitted, 0.2, 3);
+  panOffset.copy(controls.target).sub(lightCenter);
 });
 controls.addEventListener("start", () => markChanged(false));
 controls.addEventListener("end", writeHash);
@@ -889,6 +942,12 @@ let exportLabel = "";
 let exportOutput = null;
 
 const exportButton = document.getElementById("exportImage");
+
+document.getElementById("resetOffsets").addEventListener("click", () => {
+  // only the displacements: the camera stays exactly where it was framed
+  offset.fill(0);
+  markChanged();
+});
 
 function beginExport() {
   const frame = viewportSize();
@@ -1060,7 +1119,8 @@ function animate() {
   const omega = 18;
   const zeta = THREE.MathUtils.lerp(1.0, 0.3, params.bounce);
   for (let i = 0; i < params.count; i++) {
-    target[i] = dragIndex < 0 ? 0 : brushWeight(Math.abs(i - dragIndex)) * dragAmount;
+    target[i] =
+      offset[i] + (dragIndex < 0 ? 0 : brushWeight(Math.abs(i - dragIndex)) * dragAmount);
     const accel = omega * omega * (target[i] - lift[i]) - 2 * zeta * omega * liftVel[i];
     liftVel[i] += accel * dt;
     lift[i] += liftVel[i] * dt;

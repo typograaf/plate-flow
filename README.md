@@ -9,16 +9,19 @@ plate and it pulls; its neighbours interpolate along with it.
 ## The interaction
 
 - **Drag a plate** — it follows the cursor along its vertical axis, up or down,
-  and springs back to rest on release. The plate tracks the closest approach
-  between the cursor ray and that axis, so it stays under the grab point at any
-  camera angle or zoom rather than drifting off with a scaled pixel delta.
+  and **stays where you leave it**, so the sequence can be sculpted a stroke at
+  a time rather than only poked. The plate tracks the closest approach between
+  the cursor ray and that axis, so it stays under the grab point at any camera
+  angle or zoom rather than drifting off with a scaled pixel delta. `reset
+  positions` returns the displacements to zero and leaves the camera alone.
 - **Shift-scroll** — resizes the brush. The brush is measured along the
   sequence, not in space, so what moves with a dragged plate is its neighbours
   in index order and the crest follows the row.
 - **Scroll** — zooms. Zoom is kept as a multiple of the framing distance, so
   changing the arrangement refits the camera without throwing away how far in
   you had come.
-- **Drag the background** — orbits.
+- **Drag the background** — orbits. **Shift-drag** pans the camera off centre,
+  which is how you frame something other than the middle of the row.
 
 Displacement is a raised-cosine bell over the brush width, so the row moves as a
 smooth wave rather than a block. Each plate runs its own spring — `bounce` sets
@@ -28,7 +31,8 @@ the damping ratio, from a dead-stop settle to a loose overshoot.
 
 | | |
 |---|---|
-| `plates` | how many plates in the sequence (8–96) |
+| `object` | plate, or a sheet of paper in A-series proportion |
+| `count` | how many in the sequence (8–96) |
 | `spread` | spacing along the path, as a fraction of the plate diameter — below ~0.3 they fuse into a tube |
 | `curve` | morphs the path: 0 is a straight row, 0.5 a half turn, 1 a closed ring |
 | `rise` | vertical climb from the first plate to the last; with `curve` at 1 this makes a helix |
@@ -105,6 +109,9 @@ those separations stay dark.
 
 - `src/layout.js` — the path. One arc-length parameterisation covers row,
   arc, ring and helix, plus the framing data the camera needs.
+- `src/shapes.js` — the objects. Each reports its own half-extents, so spacing,
+  the camera fit and picking work off the real shape: a plate picks against a
+  projected ellipse, a sheet against a projected rectangle.
 - `src/material.js` — the plate surface: matte terracotta under a thin satin
   coat, warm sheen at grazing angles, and a procedural map of fine scratches
   and mottle so it reads as cast rather than polished.
