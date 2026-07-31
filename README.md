@@ -3,8 +3,20 @@
 A dinner plate, repeated along a path in 3D, lit like a studio render. Drag a
 plate and it pulls; its neighbours interpolate along with it.
 
+**[typograaf.github.io/plate-flow](https://typograaf.github.io/plate-flow/)**
+
     npm install
     npm run dev
+
+The build goes to `docs/` and is committed, because Pages serves a folder
+straight out of the branch — there is no build step on the other end, so the
+built files are the deployment:
+
+    npm run build && git add docs && git commit && git push
+
+Every asset URL is relative, so the page runs from wherever it is served. Not
+from githack, though: it puts an interstitial in front of any top-level HTML
+document, being built for serving assets *to* a page rather than being one.
 
 ## The interaction
 
