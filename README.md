@@ -32,6 +32,7 @@ the damping ratio, from a dead-stop settle to a loose overshoot.
 | | |
 |---|---|
 | `object` | plate, or a sheet of paper in A-series proportion |
+| `curl` | how far the sheets bend; paper only |
 | `count` | how many in the sequence (8–96) |
 | `spread` | spacing along the path, as a fraction of the plate diameter — below ~0.3 they fuse into a tube |
 | `curve` | morphs the path: 0 is a straight row, 0.5 a half turn, 1 a closed ring |
@@ -112,6 +113,14 @@ those separations stay dark.
 - `src/shapes.js` — the objects. Each reports its own half-extents, so spacing,
   the camera fit and picking work off the real shape: a plate picks against a
   projected ellipse, a sheet against a projected rectangle.
+
+A sheet is a subdivided surface pushed into shape by a height function and then
+given thickness by repeating it underneath and stitching the rim. The first
+attempt was a flat extruded rectangle and it read as a slab — paper is legible
+precisely because it is never flat, and what sells it is that the deflection is
+low-frequency and largest at the corners, the way an unweighted sheet sits.
+Each shape carries a pool of six variants handed out by index, because
+identical copies of anything organic read as one stamp repeated down the row.
 - `src/material.js` — the plate surface: matte terracotta under a thin satin
   coat, warm sheen at grazing angles, and a procedural map of fine scratches
   and mottle so it reads as cast rather than polished.

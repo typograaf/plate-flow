@@ -20,13 +20,14 @@ import {
 } from "./environment.js";
 import { buildPlateMaterial } from "./material.js";
 import { computeLayout, layoutBounds, defaultView } from "./layout.js";
-import { plateShape, sheetShape } from "./shapes.js";
+import { plateShape, paperShape } from "./shapes.js";
 
 const MAX_PLATES = 96;
 const UP = new THREE.Vector3(0, 1, 0);
 
 const params = {
   shape: 0, // 0 plate, 1 paper
+  curl: 0.5,
   count: 20,
   spread: 0.42,
   curve: 0.06,
@@ -261,7 +262,7 @@ scene.add(plateGroup);
 const plates = [];
 
 const shapes = {};
-let shape = { geometry: null, radiusX: 1.07, radiusZ: 1.07, round: true };
+let shape = { variants: [], radiusX: 1.07, radiusZ: 1.07, round: true };
 let hovered = -1;
 
 const tmpQuat = new THREE.Quaternion();
@@ -279,11 +280,11 @@ new GLTFLoader().load("/plate.glb", (gltf) => {
   if (!geometry) return;
 
   shapes.plate = plateShape(geometry);
-  shapes.paper = sheetShape();
+  shapes.paper = paperShape(params.curl);
   shape = params.shape >= 0.5 ? shapes.paper : shapes.plate;
 
   for (let i = 0; i < MAX_PLATES; i++) {
-    const mesh = new THREE.Mesh(shape.geometry, material);
+    const mesh = new THREE.Mesh(shape.variants[i % shape.variants.length], material);
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     mesh.visible = i < params.count;
@@ -294,11 +295,23 @@ new GLTFLoader().load("/plate.glb", (gltf) => {
   rebuild(true);
 });
 
-/** Swap the object the sequence is built from, keeping the arrangement. */
-function setShape() {
+/**
+ * Swap the object the sequence is built from, keeping the arrangement. Sheets
+ * are handed out from the variant pool by index, so neighbours never carry the
+ * same curl.
+ */
+function setShape(rebuildPaper = false) {
   if (!shapes.plate) return;
+
+  if (rebuildPaper) {
+    for (const geometry of shapes.paper.variants) geometry.dispose();
+    shapes.paper = paperShape(params.curl);
+  }
+
   shape = params.shape >= 0.5 ? shapes.paper : shapes.plate;
-  for (const mesh of plates) mesh.geometry = shape.geometry;
+  for (let i = 0; i < plates.length; i++) {
+    plates[i].geometry = shape.variants[i % shape.variants.length];
+  }
   rebuild();
 }
 
@@ -615,6 +628,7 @@ document.getElementById("panelToggle").addEventListener("click", () => {
  */
 const NUMERIC_KEYS = [
   "shape",
+  "curl",
   "count",
   "spread",
   "curve",
@@ -817,6 +831,11 @@ shapeSelect.addEventListener("change", () => {
   writeHash();
 });
 
+// regenerating six sheets is a few milliseconds, so it can ride the slider
+bindSlider("curl", "curl", f2, () => {
+  if (params.shape >= 0.5) setShape(true);
+});
+
 const aspectSelect = document.getElementById("aspect");
 const syncAspect = () => {
   const match = Array.from(aspectSelect.options).find(
@@ -867,7 +886,7 @@ function applySettings(raw) {
   material.roughness = params.roughness;
   material.userData.setDetail(params.detail);
   syncSliders();
-  setShape();
+  setShape(true);
   onResize();
   updateBrushHud();
   rebuild(true);
