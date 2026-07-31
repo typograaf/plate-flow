@@ -180,7 +180,6 @@ let mode = "live"; // "live" | "tracing"
 let geoDirty = true; // plate transforms changed since the last BVH build
 let camDirty = true;
 let idleSince = 0;
-let prepShown = false;
 let buildToken = 0;
 
 // ------------------------------------------------------------------ plates --
@@ -342,7 +341,6 @@ function markChanged(geometry = true) {
   }
   camDirty = true;
   idleSince = 0;
-  prepShown = false;
   if (mode === "tracing") {
     mode = "live";
     updateLighting();
@@ -780,35 +778,47 @@ function settled() {
 }
 
 let building = false;
+let tracerReady = false;
 
 /**
- * Hand the current, now-static scene to the path tracer. The BVH build runs on
- * a worker and is awaited, so a heavy arrangement does not freeze the frame —
- * and if anything moves while it builds, the result is thrown away.
+ * Hand the current, now-static scene to the path tracer, then switch to it.
+ *
+ * The order matters: the BVH build is awaited, and until it lands the tracer
+ * still holds whatever scene it was last given — an empty one, the first time.
+ * Switching mode up front means those frames render that stale scene, which
+ * looks exactly like the plates vanishing. So nothing changes over until the
+ * handover has actually completed, and a build that gets superseded, or that
+ * finishes after tracing was switched off, is dropped.
  */
 async function startTracing() {
   if (building) return;
-  mode = "tracing";
-  updateLighting();
 
-  if (geoDirty) {
-    building = true;
-    const token = ++buildToken;
-    try {
+  const token = ++buildToken;
+  building = true;
+  try {
+    if (geoDirty || !tracerReady) {
       await pathTracer.setSceneAsync(scene, camera);
-    } finally {
-      building = false;
+      tracerReady = true;
     }
-    if (token !== buildToken || mode !== "tracing") return; // superseded
-  } else {
-    pathTracer.updateLights();
-    pathTracer.updateEnvironment();
-    pathTracer.updateCamera();
+  } catch (error) {
+    console.error("Plate Flow: path tracer setup failed", error);
+    params.trace = 0;
+    syncSliders();
+    setStatus("live · path tracing unavailable");
+    return;
+  } finally {
+    building = false;
   }
 
+  if (token !== buildToken || params.trace < 0.5) return;
+
+  mode = "tracing";
+  updateLighting();
+  pathTracer.updateLights();
+  pathTracer.updateEnvironment();
+  pathTracer.updateCamera();
   geoDirty = false;
   camDirty = false;
-  prepShown = false;
 }
 
 function animate() {
@@ -855,25 +865,19 @@ function animate() {
   const busy = dragIndex >= 0 || cameraMoved || !settled();
   if (busy) {
     idleSince = 0;
-    prepShown = false;
   } else if (idleSince === 0) {
     idleSince = now;
   }
 
-  if (mode === "tracing") {
+  if (mode === "tracing" && tracerReady) {
     pathTracer.renderSample();
     setStatus(`path traced · ${Math.round(pathTracer.samples)} samples`);
   } else {
     composer.render();
-    if (params.trace >= 0.5 && plates.length && idleSince && now - idleSince > IDLE_MS) {
-      // show the notice on one frame, build the BVH on the next, so the
-      // pause is explained rather than silent
-      if (!prepShown) {
-        prepShown = true;
-        setStatus("preparing path trace");
-      } else {
-        startTracing();
-      }
+    if (building) {
+      setStatus("preparing path trace");
+    } else if (params.trace >= 0.5 && plates.length && idleSince && now - idleSince > IDLE_MS) {
+      startTracing();
     } else {
       setStatus(params.trace >= 0.5 ? "live" : "live · path tracing off");
     }
