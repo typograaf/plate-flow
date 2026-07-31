@@ -39,7 +39,7 @@ the damping ratio, from a dead-stop settle to a loose overshoot.
 | `curve` | morphs the path: 0 is a straight row, 0.5 a half turn, 1 a closed ring |
 | `rise` | vertical climb from the first plate to the last; with `curve` at 1 this makes a helix |
 | `tilt` | plate lean about the path |
-| `thickness` | scales the plate through its own axis |
+| `thickness` | scales the plate through its own axis; for paper it rebuilds the sheet, since scaling would flatten the curl too |
 | `brush` | how far the wave reaches either side of the dragged plate |
 | `bounce` | spring damping, 0 = critically damped, 1 = springy |
 | `key` | key light intensity |
@@ -126,6 +126,13 @@ axis, its rate drifts slowly along the other so the sheet is faintly conical
 rather than a clean cylinder, and the only cross-wise movement is a small ripple
 near the free edges — cockle, which is what paper does after it has taken up and
 lost moisture.
+
+The sheet is A-series, so its width is 210mm and one world unit is 100mm.
+Office paper is about a tenth of a millimetre — 0.001 units, thin enough that
+the edge all but disappears, which is exactly how paper looks. An early version
+was seven times that and read as card. Thickness is baked into the geometry
+rather than applied as a Y scale on the mesh, because scaling Y would squash
+the curl along with it and a thinner sheet would also be a flatter one.
 
 Paper also passes light. `transmission` goes on for sheets and off for china,
 which is most of why a sheet with a lit one behind it glows along the overlap

@@ -281,7 +281,7 @@ new GLTFLoader().load("/plate.glb", (gltf) => {
   if (!geometry) return;
 
   shapes.plate = plateShape(geometry);
-  shapes.paper = paperShape(params.curl);
+  shapes.paper = paperShape(params.curl, params.thick);
   shape = params.shape >= 0.5 ? shapes.paper : shapes.plate;
 
   for (let i = 0; i < MAX_PLATES; i++) {
@@ -306,7 +306,7 @@ function setShape(rebuildPaper = false) {
 
   if (rebuildPaper) {
     for (const geometry of shapes.paper.variants) geometry.dispose();
-    shapes.paper = paperShape(params.curl);
+    shapes.paper = paperShape(params.curl, params.thick);
   }
 
   shape = params.shape >= 0.5 ? shapes.paper : shapes.plate;
@@ -805,7 +805,10 @@ bindSlider("spread", "spread", f2, () => rebuild());
 bindSlider("curve", "curve", f2, () => rebuild());
 bindSlider("rise", "rise", f2, () => rebuild());
 bindSlider("tilt", "tilt", (v) => `${v}°`, () => rebuild());
-bindSlider("thick", "thick", f2, () => markChanged());
+bindSlider("thick", "thick", f2, () => {
+  if (params.shape >= 0.5) setShape(true);
+  else markChanged();
+});
 // motion
 bindSlider("brush", "brush", (v) => v.toFixed(1), () => markChanged());
 bindSlider("bounce", "bounce", f2, () => markChanged());
@@ -1178,7 +1181,9 @@ function animate() {
       tmpQuat.setFromAxisAngle(tiltAxis, h * 0.05 + float * 0.12);
       mesh.quaternion.copy(restQuat[i]).multiply(tmpQuat);
       const s = 1 + h * 0.012;
-      mesh.scale.set(s, s * params.thick, s);
+      // paper carries its thickness in the geometry, so scaling Y here would
+      // only flatten its curl
+      mesh.scale.set(s, shape.name === "paper" ? s : s * params.thick, s);
     }
   }
 

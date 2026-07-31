@@ -135,11 +135,28 @@ function paperGeometry(width, depth, thickness, curl, seed, nx = 26, nz = 36) {
 const PAPER_WIDTH = 2.1;
 const PAPER_DEPTH = PAPER_WIDTH * Math.SQRT2;
 
-/** A pool of sheets, each curled differently, in A-series proportion. */
-export function paperShape(curl = 0.5, variants = 6) {
+/*
+ * The sheet is A-series, so its width is 210mm and one world unit is 100mm.
+ * Office paper is about a tenth of a millimetre, which is 0.001 units — thin
+ * enough that the edge all but disappears, which is exactly how paper looks.
+ * Anything an order of magnitude above that reads as card, and that is what the
+ * earlier 0.007 was doing.
+ */
+const PAPER_THICKNESS = 0.0012;
+
+/**
+ * A pool of sheets, each curled differently, in A-series proportion.
+ *
+ * Thickness is baked in rather than applied as a Y scale on the mesh. Scaling Y
+ * would squash the curl along with it, so a thinner sheet would also be a
+ * flatter one — which is not how paper works.
+ */
+export function paperShape(curl = 0.5, thickness = 1, variants = 6) {
   const geometries = [];
   for (let i = 0; i < variants; i++) {
-    geometries.push(paperGeometry(PAPER_WIDTH, PAPER_DEPTH, 0.007, curl, 1013 + i * 7717));
+    geometries.push(
+      paperGeometry(PAPER_WIDTH, PAPER_DEPTH, PAPER_THICKNESS * thickness, curl, 1013 + i * 7717)
+    );
   }
   return {
     name: "paper",
