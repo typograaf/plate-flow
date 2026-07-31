@@ -7,9 +7,6 @@ import { GradientEquirectTexture } from "three-gpu-pathtracer";
  * with no HDRI dependency. Mostly dark with a single dominant softbox: that
  * contrast is what keeps the subject from washing out, and it gives the plates
  * one clear bright side and one dark side.
- *
- * The raster path needs this PMREM-filtered; the path tracer needs the raw
- * equirect, so both are returned and swapped per mode.
  */
 function makeEnvTexture() {
   const w = 1024;
@@ -67,15 +64,14 @@ function makeEnvTexture() {
   return tex;
 }
 
-export function buildEnvironment(renderer, scene) {
+export function buildEnvironment(scene) {
+  // Assigned raw, not PMREM-filtered. The renderer converts and caches an
+  // equirect `scene.environment` itself, and the path tracer needs the
+  // untouched pixel data — so one texture serves both and nothing gets swapped
+  // underneath a running build.
   const equirect = makeEnvTexture();
-  const pmrem = new THREE.PMREMGenerator(renderer);
-  pmrem.compileEquirectangularShader();
-  const filtered = pmrem.fromEquirectangular(equirect).texture;
-  pmrem.dispose();
-
-  scene.environment = filtered;
-  return { equirect, filtered };
+  scene.environment = equirect;
+  return equirect;
 }
 
 /**
@@ -103,7 +99,7 @@ export function buildLights(scene) {
 
   const key = new THREE.DirectionalLight(0xfff3e4, 3.4);
   key.castShadow = true;
-  key.shadow.mapSize.set(4096, 4096);
+  key.shadow.mapSize.set(2048, 2048);
   key.shadow.bias = -0.0003;
   key.shadow.normalBias = 0.025;
   scene.add(key);

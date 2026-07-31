@@ -6,7 +6,9 @@ import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { GTAOPass } from "three/examples/jsm/postprocessing/GTAOPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
-import { WebGLPathTracer } from "three-gpu-pathtracer";
+import { WebGLPathTracer, DenoiseMaterial } from "three-gpu-pathtracer";
+import { ParallelMeshBVHWorker } from "three-mesh-bvh/src/workers/ParallelMeshBVHWorker.js";
+import { FullScreenQuad } from "three/examples/jsm/postprocessing/Pass.js";
 
 import {
   buildEnvironment,
@@ -38,6 +40,8 @@ const params = {
   warmth: 0.64,
   ambient: 0.48,
   exposure: 1.0,
+  bounces: 4,
+  denoise: 0.7,
   trace: 1,
   color: "#f2f0ec",
   bg: "#d9dbdc",
@@ -73,7 +77,7 @@ controls.zoomSpeed = 0.8;
 controls.minPolarAngle = 0.25;
 controls.maxPolarAngle = Math.PI - 0.35;
 
-const env = buildEnvironment(renderer, scene);
+buildEnvironment(scene);
 const backdrop = buildBackdrop(scene, params.bg);
 const lights = buildLights(scene);
 
@@ -98,10 +102,10 @@ gtao.updateGtaoMaterial({
   distanceExponent: 1.0,
   thickness: 2.5,
   scale: 1.35,
-  samples: 16,
+  samples: 8,
   screenSpaceRadius: false,
 });
-gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 4, rings: 2, samples: 16 });
+gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 4, rings: 2, samples: 8 });
 composer.addPass(gtao);
 
 const bloom = new UnrealBloomPass(
@@ -119,7 +123,7 @@ composer.addPass(new OutputPass());
  * hand-off is a sharpening rather than a cut.
  */
 const pathTracer = new WebGLPathTracer(renderer);
-pathTracer.bounces = 5;
+pathTracer.setBVHWorker(new ParallelMeshBVHWorker());
 pathTracer.filterGlossyFactor = 0.5;
 // on a 2x display a full-resolution sample is four times the work, which is
 // long enough per frame to feel like a stall — trade a little sharpness back
@@ -132,6 +136,44 @@ pathTracer.lowResScale = 0.35;
 pathTracer.rasterizeScene = true;
 pathTracer.rasterizeSceneCallback = () => composer.render();
 
+/*
+ * Edge-aware denoise on the way to the canvas. It is a bilateral filter, not
+ * the trained network Blender uses, but noise falls as roughly 1/sqrt(samples)
+ * and this buys back the first few hundred — so the early frames are usable
+ * instead of a sandstorm. Strength eases off as the estimate improves, or it
+ * would keep smearing detail long after the noise has gone.
+ */
+const denoiseMaterial = new DenoiseMaterial({
+  map: null,
+  blending: THREE.NoBlending,
+  premultipliedAlpha: renderer.getContextAttributes().premultipliedAlpha,
+  transparent: true,
+});
+const denoiseQuad = new FullScreenQuad(denoiseMaterial);
+
+pathTracer.renderToCanvasCallback = (target, r, quad) => {
+  const autoClear = r.autoClear;
+  r.autoClear = false;
+
+  if (params.denoise > 0.001) {
+    const fade = THREE.MathUtils.clamp(1 - pathTracer.samples / 220, 0.12, 1);
+    const strength = params.denoise * fade;
+    denoiseMaterial.map = target.texture;
+    denoiseMaterial.opacity = quad.material.opacity;
+    // the library switches the quad's blending during its fade-in; match it or
+    // the cross-fade from the raster image breaks
+    denoiseMaterial.blending = quad.material.blending;
+    denoiseMaterial.sigma = 1 + strength * 4.5;
+    denoiseMaterial.threshold = 0.02 + strength * 0.09;
+    denoiseMaterial.kSigma = 1;
+    denoiseQuad.render(r);
+  } else {
+    quad.render(r);
+  }
+
+  r.autoClear = autoClear;
+};
+
 const IDLE_MS = 320;
 let mode = "live"; // "live" | "tracing"
 
@@ -139,6 +181,7 @@ let geoDirty = true; // plate transforms changed since the last BVH build
 let camDirty = true;
 let idleSince = 0;
 let prepShown = false;
+let buildToken = 0;
 
 // ------------------------------------------------------------------ plates --
 
@@ -202,6 +245,7 @@ let lightRadius = 1;
 function updateLighting() {
   applyLighting(lights, scene, renderer, params, mode === "tracing" ? "traced" : "live");
   fitLights(lights, lightCenter, lightRadius, params);
+  pathTracer.bounces = Math.round(params.bounces);
 }
 
 function rebuild(frameCamera = false) {
@@ -292,7 +336,10 @@ let dragGrab = 0;
 
 /** Anything that invalidates the converged image comes through here. */
 function markChanged(geometry = true) {
-  if (geometry) geoDirty = true;
+  if (geometry) {
+    geoDirty = true;
+    buildToken++;
+  }
   camDirty = true;
   idleSince = 0;
   prepShown = false;
@@ -500,6 +547,8 @@ const NUMERIC_KEYS = [
   "warmth",
   "ambient",
   "exposure",
+  "bounces",
+  "denoise",
   "trace",
 ];
 const STORE_KEY = "plate-flow:settings";
@@ -650,6 +699,9 @@ bindSlider("softness", "softness", f2, relight);
 bindSlider("warmth", "warmth", f2, relight);
 bindSlider("ambient", "ambient", f2, relight);
 bindSlider("exposure", "exposure", f2, relight);
+// render
+bindSlider("bounces", "bounces", (v) => String(Math.round(v)), relight);
+bindSlider("denoise", "denoise", f2, () => markChanged(false));
 // colour
 bindColor("color", "color", (value) => material.color.set(value));
 bindColor("bg", "bg", (value) => {
@@ -727,22 +779,32 @@ function settled() {
   return true;
 }
 
-/** Hand the current, now-static scene to the path tracer. */
-function startTracing() {
+let building = false;
+
+/**
+ * Hand the current, now-static scene to the path tracer. The BVH build runs on
+ * a worker and is awaited, so a heavy arrangement does not freeze the frame —
+ * and if anything moves while it builds, the result is thrown away.
+ */
+async function startTracing() {
+  if (building) return;
   mode = "tracing";
   updateLighting();
 
-  // the tracer wants the raw equirect environment; the raster path wants the
-  // PMREM-filtered one, so swap around the handover and put it straight back
-  scene.environment = env.equirect;
   if (geoDirty) {
-    pathTracer.setScene(scene, camera);
+    building = true;
+    const token = ++buildToken;
+    try {
+      await pathTracer.setSceneAsync(scene, camera);
+    } finally {
+      building = false;
+    }
+    if (token !== buildToken || mode !== "tracing") return; // superseded
   } else {
     pathTracer.updateLights();
     pathTracer.updateEnvironment();
     pathTracer.updateCamera();
   }
-  scene.environment = env.filtered;
 
   geoDirty = false;
   camDirty = false;

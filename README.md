@@ -43,6 +43,8 @@ the damping ratio, from a dead-stop settle to a loose overshoot.
 | `warmth` | key colour, cool blue through warm amber |
 | `ambient` | how much the environment fills the shadows |
 | `exposure` | tone-mapping exposure |
+| `bounces` | light bounces the tracer follows; fewer converges faster |
+| `denoise` | edge-aware filter over the traced image |
 | `plates` (colour) | plate base colour |
 | `backdrop` | background colour; the interface flips to light-on-dark when it gets dark |
 | `trace` | path-trace once nothing has moved for a moment |
@@ -134,9 +136,31 @@ The hash carries everything, so these are just links:
 - tight ring — `#count=44&spread=0.26&curve=1&rise=0&tilt=45&thick=2.4`
 - white on near-black — `#count=20&spread=0.42&curve=0.06&tilt=22&color=f2f0ec&bg=2b2f33`
 
+## Denoising
+
+Noise in a path traced image falls as roughly one over the square root of the
+sample count, so the last of it is very expensive to buy. The `denoise` control
+runs an edge-aware bilateral filter over the traced result on its way to the
+canvas, which makes the first few hundred samples usable instead of a
+sandstorm. Its strength eases off as the estimate improves — a fixed filter
+keeps smearing detail long after the noise it was hiding has gone.
+
+This is not what Blender does. Blender uses Open Image Denoise, a trained
+network that takes albedo and normal buffers alongside the colour and is far
+better at low sample counts, particularly with fireflies, which a bilateral
+filter treats as edges and preserves. There is a port — `oidn-web` — that runs
+the same weights through TensorFlow.js on WebGPU. It would mean a WebGPU
+requirement, the TFJS runtime, and a weights file of several megabytes, plus a
+readback from the WebGL target on every denoise. Worth it if the still image is
+the point; not done here.
+
 ## Cost
 
 Path tracing is the expensive part. Samples render at reduced scale on high-DPI
-displays and in four tiles, so no single frame blocks for long, and the BVH is
-rebuilt only when the plates have actually moved. Turn `trace` off in the panel
-to stay on the raster path.
+displays and in four tiles, so no single frame blocks for long. The BVH is
+rebuilt only when the plates have actually moved, on a worker, and a rebuild
+that is superseded by new input is thrown away rather than finished. Turn
+`trace` off in the panel to stay on the raster path.
+
+On the raster side the shadow map is 2048 and the AO runs eight samples: both
+are blurred enough afterwards that the larger settings only cost frames.
