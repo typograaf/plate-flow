@@ -34,7 +34,8 @@ the damping ratio, from a dead-stop settle to a loose overshoot.
 | `object` | plate, or a sheet of paper in A-series proportion — a shortcut to either end of `change` |
 | `change` | scrubs between the two: 0 a stack of paper, 1 a stack of plates, empty in the middle |
 | `seconds` | how long `play` takes to run the change |
-| `ease` | the shape of the change: 0 an even rate, 1 slow at both ends and quick through the middle |
+| `ease` | the easing curve, as a cubic bezier: `x1, y1, x2, y2`, the same four numbers Figma and CSS take |
+| `grow` | how much of an object's arrival shows as size: 0 it pops in whole, 1 it comes all the way up from nothing |
 | `curl` | how far the sheets bend; paper only |
 | `twist` | progressive spin along the sequence, so the stack fans |
 | `count` | how many in the sequence (8–96) |
@@ -79,15 +80,41 @@ so there are two pools of meshes and two materials, and what varies is how much
 of each is *there*. The tracer and the shadow pass walk only what is visible, so
 the stack that is not there costs nothing beyond the meshes sitting in the graph.
 
-Objects arrive whole and leave whole — they pop, they do not grow. So the change
-*is* a count running down and back up, and the only thing left to shape is how
-that count travels. That is `ease`: it bends the rate from even to a hard S,
-slow at both ends and quick through the middle.
+The change *is* a count running down and back up, so the shape of it is the
+shape of that count travelling. The count is fractional, and its fraction is
+exactly the object on the boundary and how far through its own turn it is —
+which object that is falls out of the count rather than needing a schedule of
+its own. `grow` is how much of that turn shows as size: at 0 an object is
+simply there or not, at 1 it comes the whole way up from nothing, and in
+between it appears part-grown and finishes.
 
-Both stacks keep their **last** slots rather than their first, so the sheets
-empty towards the far end and the plates fill back out from it. That end is the
-pivot of the whole change, and the near one is what the panel covers at the
-default framing — the wrong place for it to happen.
+It runs **down the frame and back up it**: sheets go from the top down, plates
+arrive from the bottom up, both stacks keeping their lowest slots so that both
+halves pivot on the same place. The order is by where each object sits *on
+screen*, not by its place in the sequence and not by world height — orbit
+underneath and what was the top is now the bottom, and it has to still read as
+running downwards. It is measured from where each object is actually standing,
+drag and drift included, so one pulled out of the row leaves with the height it
+now has.
+
+## Easing
+
+`ease` takes a cubic bezier written the way Figma and CSS write it — the two
+control points of a curve from (0,0) to (1,1), `0.86, 0, 0.18, 1` by default.
+Paste four numbers in from a design file, or a whole `cubic-bezier(…)`, and the
+panel draws the curve underneath so a typo is visible rather than just a change
+that feels wrong. A string that does not parse turns the field red and leaves
+the curve in use alone.
+
+`x` is clamped to 0..1, because outside it the curve doubles back and time runs
+backwards. `y` is left alone, which is what lets a curve overshoot its end and
+come back.
+
+Reading it is a root find. The curve is parametric, so the x you have is not the
+t it is drawn by, and y cannot be had without solving for t first. Newton gets
+there in two or three steps wherever the curve is steep — and a deep ease is
+flat at both ends, where the derivative says nothing useful, so a bisection
+finishes those.
 
 Spacing and the camera fit are taken from **both** objects rather than from
 whichever is currently in the sequence. Deriving them from the current one would
@@ -101,12 +128,25 @@ paper half in tenths:
 
 | `ease` | coverage, % |
 |---|---|
-| 0 | 11.5 10.6 9.6 8.8 7.8 6.8 5.7 4.6 3.4 2.2 0 |
-| 1 | 11.5 11.2 10.6 9.6 8.3 6.8 4.6 2.8 1.5 0 0 |
+| `0, 0, 1, 1` | 10.4 9.3 8.3 7.3 6.5 5.9 5.0 3.9 3.1 1.9 0 |
+| `0.86, 0, 0.18, 1` | 10.5 10.3 10.3 9.9 8.9 6.4 2.5 1.3 0 0 0 |
 
-Even against S-shaped, which is what the control claims. Stepping finely enough
-to resolve single objects, coverage moves in jumps of about 0.35% with nothing
-in between them — discrete arrivals, no fade.
+Even against the default's long hold and quick middle, which is what the curve
+says it should do. And the height of what is left runs down the frame through
+the paper half and back up it through the plates, 0.44 → 0.51 → 0.43 of the way
+down.
+
+Stepping finely enough to resolve a single object arriving, `grow` does what it
+claims — the same crossing, in coverage per step:
+
+| `grow` | |
+|---|---|
+| 0 | 0 0 0 0 0 0 **0.41** 0 0 0 0 0 |
+| 0.35 | 0.01 0.04 0.01 0.01 0 0 **0.15** 0 0 0.01 0.01 0.01 |
+| 1 | 0.04 0.09 0.03 0.04 0.02 0.03 **0** 0 0 0 0 0 |
+
+A step and nothing else, a smaller step with a ramp around it, and a ramp with
+no step at all.
 
 ## Export
 

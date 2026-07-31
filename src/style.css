@@ -266,6 +266,35 @@ input[type="range"]::-webkit-slider-thumb {
   cursor: pointer;
 }
 
+.ctl-text input[type="text"] {
+  grid-column: 2 / 4;
+  min-width: 0;
+  font-family: inherit;
+  font-size: 10px;
+  letter-spacing: 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  background: transparent;
+  border: 1px solid var(--line);
+  padding: 3px 6px;
+}
+
+.ctl-text input[type="text"]:focus {
+  outline: none;
+  border-color: var(--ink);
+}
+
+/* four numbers that do not parse are otherwise silent: the change just feels
+   wrong, with nothing to say why */
+.ctl-text input[type="text"][data-bad="true"] {
+  border-color: #c2544a;
+}
+
+.ease-curve {
+  width: 100%;
+  height: 56px;
+}
+
 .ctl-toggle input[type="checkbox"] {
   appearance: none;
   width: 22px;

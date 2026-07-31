@@ -30,7 +30,8 @@ const UP = new THREE.Vector3(0, 1, 0);
 const params = {
   morph: 1, // 0 a stack of paper, 1 a stack of plates, between them the change
   seconds: 3.2, // how long the change takes to play
-  ease: 0.7, // 0 a constant rate of change, 1 slow at both ends
+  ease: "0.86, 0, 0.18, 1", // the easing curve, as Figma and CSS write it
+  grow: 0.35, // 0 an object pops in whole, 1 it grows the whole way from nothing
   curl: 0.5,
   twist: 0,
   count: 20,
@@ -398,16 +399,88 @@ function refreshPaper() {
  *
  * Objects arrive whole and leave whole. So the change is exactly a count of
  * them running down and back up, and the only thing there is to shape is how
- * that count travels: `ease` bends it from a constant rate to a hard S, slow at
- * both ends and quick through the middle.
+ * that count travels — which is what `ease` is.
  *
  * It runs down the frame and back up it: sheets go from the top down, plates
  * arrive from the bottom up. Both stacks keep their lowest slots, so both halves
  * pivot on the same place — the floor of the sequence.
  */
+
+/*
+ * Easing as a cubic bezier, written the way Figma and CSS write it: the two
+ * control points of a curve from (0,0) to (1,1), x for time and y for how far
+ * through the change it has got. Those four numbers are the whole vocabulary,
+ * and they paste straight in and out of a design file.
+ *
+ * x is clamped to 0..1 because outside it the curve doubles back on itself and
+ * time runs backwards. y is left alone, which is what lets a curve overshoot
+ * its end and come back — the count runs past full and settles.
+ */
+const EASE_DEFAULT = "0.86, 0, 0.18, 1";
+const bez = { ax: 0, bx: 0, cx: 0, ay: 0, by: 0, cy: 0 };
+let easePoints = [0.86, 0, 0.18, 1];
+
+function parseEase(text) {
+  const parts = String(text)
+    .replace(/cubic-bezier|[()]/g, "")
+    .split(/[\s,]+/)
+    .filter(Boolean)
+    .map(Number);
+  if (parts.length !== 4 || !parts.every(Number.isFinite)) return null;
+  return [
+    THREE.MathUtils.clamp(parts[0], 0, 1),
+    parts[1],
+    THREE.MathUtils.clamp(parts[2], 0, 1),
+    parts[3],
+  ];
+}
+
+function setEase(points) {
+  easePoints = points;
+  const [x1, y1, x2, y2] = points;
+  bez.cx = 3 * x1;
+  bez.bx = 3 * (x2 - x1) - bez.cx;
+  bez.ax = 1 - bez.cx - bez.bx;
+  bez.cy = 3 * y1;
+  bez.by = 3 * (y2 - y1) - bez.cy;
+  bez.ay = 1 - bez.cy - bez.by;
+}
+setEase(easePoints);
+
+const curveX = (t) => ((bez.ax * t + bez.bx) * t + bez.cx) * t;
+const curveY = (t) => ((bez.ay * t + bez.by) * t + bez.cy) * t;
+const slopeX = (t) => (3 * bez.ax * t + 2 * bez.bx) * t + bez.cx;
+
+/*
+ * The curve is parametric, so the x you have is not the t it is drawn by: the y
+ * has to be found by solving for t first. Newton gets there in two or three
+ * steps wherever the curve is steep, and a deep ease is flat at both ends where
+ * the derivative says nothing useful — so a bisection finishes those.
+ */
 function eased(u) {
-  const s = u * u * u * (u * (u * 6 - 15) + 10); // smootherstep
-  return THREE.MathUtils.lerp(u, s, params.ease);
+  if (u <= 0) return 0;
+  if (u >= 1) return 1;
+
+  let t = u;
+  for (let i = 0; i < 8; i++) {
+    const x = curveX(t) - u;
+    if (Math.abs(x) < 1e-6) return curveY(t);
+    const d = slopeX(t);
+    if (Math.abs(d) < 1e-6) break;
+    t = THREE.MathUtils.clamp(t - x / d, 0, 1);
+  }
+
+  let lo = 0;
+  let hi = 1;
+  t = u;
+  for (let i = 0; i < 24; i++) {
+    const x = curveX(t);
+    if (Math.abs(x - u) < 1e-6) break;
+    if (u > x) lo = t;
+    else hi = t;
+    t = (lo + hi) / 2;
+  }
+  return curveY(t);
 }
 
 /* How many of each stack stand in the sequence, kept for the frame: the loop
@@ -419,6 +492,20 @@ function measureStacks() {
   const plates = eased(THREE.MathUtils.clamp(params.morph * 2 - 1, 0, 1));
   standing.paper = params.count * (1 - sheets);
   standing.plate = params.count * plates;
+}
+
+/*
+ * How far the object ranked `r` has arrived, 0 to 1. The count is fractional,
+ * so its fraction is exactly the object on the boundary and how far through its
+ * own turn it is — one object is mid-arrival at any moment, and which one falls
+ * out of the count rather than needing a schedule of its own.
+ *
+ * `grow` is how much of that shows as size: at 0 an object is simply there or
+ * not, at 1 it comes the whole way up from nothing.
+ */
+function arrival(r, name) {
+  const p = THREE.MathUtils.clamp(r + 1 - params.count + standing[name], 0, 1);
+  return p * p * (3 - 2 * p); // smoothstep, so it does not start and stop hard
 }
 
 /*
@@ -683,8 +770,7 @@ function pickPlate() {
 
   for (let i = 0; i < params.count; i++) {
     // an empty slot is not something to grab
-    const held = params.count - Math.max(standing.paper, standing.plate);
-    if (rank[i] < held) continue;
+    if (arrival(rank[i], "paper") <= 0 && arrival(rank[i], "plate") <= 0) continue;
 
     pickCenter.copy(livePos[i]).project(camera);
     if (pickCenter.z > 1) continue; // behind the camera
@@ -767,7 +853,7 @@ document.getElementById("panelToggle").addEventListener("click", () => {
 const NUMERIC_KEYS = [
   "morph",
   "seconds",
-  "ease",
+  "grow",
   "curl",
   "twist",
   "count",
@@ -811,6 +897,7 @@ function serialize() {
   out.set("color", params.color.replace("#", ""));
   out.set("bg", params.bg.replace("#", ""));
   out.set("ink", params.ink.replace("#", ""));
+  out.set("ease", params.ease);
   // `offset` here is the module-level displacement array; the camera vector
   // needs its own name
   const viewOffset = new THREE.Vector3().subVectors(camera.position, controls.target);
@@ -842,6 +929,12 @@ function deserialize(raw) {
   for (const key of ["color", "bg", "ink"]) {
     const value = values.get(key);
     if (value) params[key] = value.startsWith("#") ? value : `#${value}`;
+  }
+
+  const curve = parseEase(values.get("ease"));
+  if (curve) {
+    params.ease = values.get("ease");
+    setEase(curve);
   }
 
   const az = parseFloat(values.get("az"));
@@ -935,6 +1028,8 @@ function applyTheme(value) {
   themeColor.set(value);
   const luminance = 0.2126 * themeColor.r + 0.7152 * themeColor.g + 0.0722 * themeColor.b;
   document.body.dataset.theme = luminance < 0.16 ? "dark" : "light";
+  // the curve is drawn in the ink colour, which the theme has just changed
+  drawEaseCurve();
 }
 
 const settingsField = document.getElementById("settings");
@@ -1022,10 +1117,104 @@ bindSlider(
   (v) => `${v.toFixed(1)}s`,
   () => {}
 );
+/*
+ * The easing field, and a drawing of what is in it. The curve is the one thing
+ * here you cannot read off four numbers at a glance, and a typo in them is
+ * silent otherwise — it just makes the change feel wrong.
+ */
+const easeField = document.getElementById("ease");
+const easeCurve = document.getElementById("easeCurve");
+const easeCtx = easeCurve.getContext("2d");
+
+function drawEaseCurve() {
+  const w = easeCurve.width;
+  const h = easeCurve.height;
+  const pad = 10;
+  const ink = getComputedStyle(easeCurve).color;
+  const [x1, y1, x2, y2] = easePoints;
+
+  /* A curve is free to leave 0..1 on the way — that is the point of letting the
+     control points overshoot — so the drawing fits whatever range it covers
+     rather than assuming the unit square, and the square is drawn inside it.
+     The handles are fitted too: one sitting off the top of the frame is worse
+     than a curve with some room above it. */
+  let low = Math.min(0, y1, y2);
+  let high = Math.max(1, y1, y2);
+  for (let i = 0; i <= 32; i++) {
+    const y = curveY(i / 32);
+    low = Math.min(low, y);
+    high = Math.max(high, y);
+  }
+  const px = (x) => pad + x * (w - pad * 2);
+  const py = (y) => h - pad - ((y - low) / (high - low)) * (h - pad * 2);
+
+  easeCtx.clearRect(0, 0, w, h);
+  easeCtx.globalAlpha = 0.22;
+  easeCtx.strokeStyle = ink;
+  easeCtx.lineWidth = 2;
+  easeCtx.strokeRect(px(0), py(1), px(1) - px(0), py(0) - py(1));
+
+  // the handles, as a design tool draws them
+  easeCtx.globalAlpha = 0.4;
+  easeCtx.beginPath();
+  easeCtx.moveTo(px(0), py(0));
+  easeCtx.lineTo(px(x1), py(y1));
+  easeCtx.moveTo(px(1), py(1));
+  easeCtx.lineTo(px(x2), py(y2));
+  easeCtx.stroke();
+  for (const [x, y] of [
+    [x1, y1],
+    [x2, y2],
+  ]) {
+    easeCtx.beginPath();
+    easeCtx.arc(px(x), py(y), 4, 0, Math.PI * 2);
+    easeCtx.fillStyle = ink;
+    easeCtx.fill();
+  }
+
+  easeCtx.globalAlpha = 1;
+  easeCtx.lineWidth = 3;
+  easeCtx.beginPath();
+  for (let i = 0; i <= 64; i++) {
+    const t = i / 64;
+    const x = px(curveX(t));
+    const y = py(curveY(t));
+    if (i === 0) easeCtx.moveTo(x, y);
+    else easeCtx.lineTo(x, y);
+  }
+  easeCtx.stroke();
+}
+
+function applyEase(text, live) {
+  const points = parseEase(text);
+  easeField.dataset.bad = points ? "false" : "true";
+  if (!points) return;
+  params.ease = text.trim();
+  setEase(points);
+  drawEaseCurve();
+  if (live) {
+    markChanged();
+    writeHash();
+  }
+}
+
+const syncEase = () => {
+  easeField.value = params.ease;
+  applyEase(params.ease, false);
+};
+syncEase();
+syncers.push(syncEase);
+easeField.addEventListener("input", () => applyEase(easeField.value, true));
+easeField.addEventListener("focus", () => easeField.select());
+// a field left holding something unparseable goes back to what is in use
+easeField.addEventListener("blur", () => {
+  if (easeField.dataset.bad === "true") syncEase();
+});
+
 bindSlider(
-  "ease",
-  "ease",
-  (v) => (v <= 0 ? "even" : v >= 1 ? "smooth" : v.toFixed(2)),
+  "grow",
+  "grow",
+  (v) => (v <= 0 ? "pop" : v.toFixed(2)),
   () => markChanged()
 );
 
@@ -1608,15 +1797,16 @@ function animate() {
         const mesh = stack.meshes[i];
         if (!mesh) break;
 
-        // an object is either standing in its slot or it is not there
-        mesh.visible = rank[i] >= params.count - standing[stack.name];
+        const p = arrival(rank[i], stack.name);
+        mesh.visible = p > 0;
         if (!mesh.visible) continue;
 
         mesh.position.copy(livePos[i]);
         mesh.quaternion.copy(restQuat[i]).multiply(tmpQuat);
         // paper carries its thickness in the geometry, so scaling Y here would
         // only flatten its curl
-        mesh.scale.set(s, stack.name === "paper" ? s : s * params.thick, s);
+        const g = s * (1 - params.grow * (1 - p));
+        mesh.scale.set(g, stack.name === "paper" ? g : g * params.thick, g);
       }
     }
   }
