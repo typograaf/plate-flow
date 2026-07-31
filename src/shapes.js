@@ -42,27 +42,35 @@ function seeded(seed) {
  * One sheet: a subdivided surface pushed into shape by a height function, then
  * given thickness by repeating it underneath and stitching the rim.
  *
- * A flat extruded rectangle was the first attempt and it reads as a slab —
- * paper is legible precisely because it is never flat. What sells it is that
- * the deflection is low-frequency and largest at the corners, which is how an
- * unweighted sheet actually sits.
+ * The height function matters more than anything else here. Paper is a
+ * developable surface — it bends in one direction at a time, because the fibres
+ * do not stretch. Curve it in both at once and the eye reads rubber or thin
+ * plastic immediately, which is what a term in both u and v was doing. So the
+ * bend runs about one axis, its rate drifts slowly along the other so the sheet
+ * is faintly conical rather than a clean cylinder, and the only cross-wise
+ * movement is a small ripple near the free edges — cockle, which is what paper
+ * does when it has absorbed and released moisture.
  */
-function paperGeometry(width, depth, thickness, curl, seed, nx = 24, nz = 34) {
+function paperGeometry(width, depth, thickness, curl, seed, nx = 26, nz = 36) {
   const rand = seeded(seed);
+  const acrossLength = rand() < 0.5; // which axis the sheet rolls about
+  const bend = (0.55 + rand() * 0.75) * (rand() < 0.5 ? -1 : 1);
+  const cone = (rand() * 2 - 1) * 0.45; // bend rate drifts along the other axis
+  const skew = (rand() * 2 - 1) * 0.3; // one end lifts further than the other
+  const cockle = 0.05 + rand() * 0.07;
   const phase = rand() * Math.PI * 2;
-  const twist = rand() * Math.PI * 2;
-  const lean = rand();
-  const corner = rand() * 2 - 1;
-  const amplitude = curl * width * 0.16;
+  const amplitude = curl * width * 0.17;
+
+  // a hand-stacked pile is never flush: nudge and rotate each sheet a little
+  const nudgeX = (rand() * 2 - 1) * width * 0.02;
+  const nudgeZ = (rand() * 2 - 1) * depth * 0.02;
+  const spin = (rand() * 2 - 1) * 0.03;
 
   const height = (u, v) => {
-    // a shallow cylindrical curl, rolled towards one axis or the other
-    let y = lean * 0.5 * (v * v - 0.33) + (1 - lean) * 0.5 * (u * u - 0.33);
-    // opposite corners lift, which is what a dropped sheet does
-    y += 0.5 * corner * u * v;
-    // and a slow undulation so no two sheets sit the same
-    y += 0.22 * Math.sin(u * 2.1 + phase) * Math.cos(v * 1.7 + twist);
-    return y * amplitude;
+    const a = acrossLength ? v : u; // the axis it bends about
+    const b = acrossLength ? u : v; // the axis that stays straight
+    const rate = bend * (1 + cone * b);
+    return (rate * (a * a - 0.333) + skew * a * a * a + cockle * Math.sin(b * 3.3 + phase) * b * b) * amplitude;
   };
 
   const cols = nx + 1;
@@ -117,6 +125,8 @@ function paperGeometry(width, depth, thickness, curl, seed, nx = 24, nz = 34) {
   geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
   geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
   geometry.setIndex(indices);
+  geometry.rotateY(spin);
+  geometry.translate(nudgeX, 0, nudgeZ);
   geometry.computeVertexNormals();
   geometry.computeBoundingBox();
   return geometry;
@@ -129,7 +139,7 @@ const PAPER_DEPTH = PAPER_WIDTH * Math.SQRT2;
 export function paperShape(curl = 0.5, variants = 6) {
   const geometries = [];
   for (let i = 0; i < variants; i++) {
-    geometries.push(paperGeometry(PAPER_WIDTH, PAPER_DEPTH, 0.018, curl, 1013 + i * 7717));
+    geometries.push(paperGeometry(PAPER_WIDTH, PAPER_DEPTH, 0.007, curl, 1013 + i * 7717));
   }
   return {
     name: "paper",

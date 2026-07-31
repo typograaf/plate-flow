@@ -28,6 +28,7 @@ const UP = new THREE.Vector3(0, 1, 0);
 const params = {
   shape: 0, // 0 plate, 1 paper
   curl: 0.5,
+  twist: 0,
   count: 20,
   spread: 0.42,
   curve: 0.06,
@@ -312,6 +313,17 @@ function setShape(rebuildPaper = false) {
   for (let i = 0; i < plates.length; i++) {
     plates[i].geometry = shape.variants[i % shape.variants.length];
   }
+
+  /* Paper is thin enough to pass light, and that is a large part of reading as
+     paper rather than as a white card: a sheet with a lit one behind it glows
+     along the overlap instead of going flat grey. Glazed china does not. */
+  const paper = shape.name === "paper";
+  material.transmission = paper ? 0.3 : 0;
+  material.thickness = paper ? 0.06 : 0;
+  material.ior = paper ? 1.33 : 1.5;
+  material.sheen = paper ? 0 : 0.3;
+  material.needsUpdate = true;
+
   rebuild();
 }
 
@@ -629,6 +641,7 @@ document.getElementById("panelToggle").addEventListener("click", () => {
 const NUMERIC_KEYS = [
   "shape",
   "curl",
+  "twist",
   "count",
   "spread",
   "curve",
@@ -835,6 +848,7 @@ shapeSelect.addEventListener("change", () => {
 bindSlider("curl", "curl", f2, () => {
   if (params.shape >= 0.5) setShape(true);
 });
+bindSlider("twist", "twist", (v) => `${Math.round(v)}°`, () => rebuild());
 
 const aspectSelect = document.getElementById("aspect");
 const syncAspect = () => {

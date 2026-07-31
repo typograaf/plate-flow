@@ -13,7 +13,7 @@ const TILT_AXIS = new THREE.Vector3(0, 0, 1);
  * slabs nest in the reference frame.
  */
 export function computeLayout(params, diameter, positions, quaternions) {
-  const { count, spread, curve, rise, tilt } = params;
+  const { count, spread, curve, rise, tilt, twist } = params;
   const step = diameter * spread;
   const span = Math.max(count - 1, 1) * step;
   const theta = curve * Math.PI * 2;
@@ -22,6 +22,8 @@ export function computeLayout(params, diameter, positions, quaternions) {
 
   const qHeading = new THREE.Quaternion();
   const qTilt = new THREE.Quaternion().setFromAxisAngle(TILT_AXIS, tiltRad);
+  const qTwist = new THREE.Quaternion();
+  const twistRad = THREE.MathUtils.degToRad(twist || 0);
 
   for (let i = 0; i < count; i++) {
     const t = count > 1 ? i / (count - 1) : 0.5;
@@ -40,7 +42,10 @@ export function computeLayout(params, diameter, positions, quaternions) {
     positions[i].set(x, (t - 0.5) * rise, z);
 
     qHeading.setFromAxisAngle(UP, -heading);
-    quaternions[i].copy(qHeading).multiply(qTilt);
+    // twist last, so it spins each object in its own plane rather than
+    // swinging it around the world axis
+    qTwist.setFromAxisAngle(UP, twistRad * t);
+    quaternions[i].copy(qHeading).multiply(qTilt).multiply(qTwist);
   }
 }
 

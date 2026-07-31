@@ -33,6 +33,7 @@ the damping ratio, from a dead-stop settle to a loose overshoot.
 |---|---|
 | `object` | plate, or a sheet of paper in A-series proportion |
 | `curl` | how far the sheets bend; paper only |
+| `twist` | progressive spin along the sequence, so the stack fans |
 | `count` | how many in the sequence (8–96) |
 | `spread` | spacing along the path, as a fraction of the plate diameter — below ~0.3 they fuse into a tube |
 | `curve` | morphs the path: 0 is a straight row, 0.5 a half turn, 1 a closed ring |
@@ -115,12 +116,23 @@ those separations stay dark.
   projected ellipse, a sheet against a projected rectangle.
 
 A sheet is a subdivided surface pushed into shape by a height function and then
-given thickness by repeating it underneath and stitching the rim. The first
-attempt was a flat extruded rectangle and it read as a slab — paper is legible
-precisely because it is never flat, and what sells it is that the deflection is
-low-frequency and largest at the corners, the way an unweighted sheet sits.
-Each shape carries a pool of six variants handed out by index, because
-identical copies of anything organic read as one stamp repeated down the row.
+given thickness by repeating it underneath and stitching the rim.
+
+The height function is the whole thing. Paper is a **developable surface** — it
+bends in one direction at a time, because the fibres do not stretch. Curve it in
+both at once and the eye reads rubber or thin plastic immediately, which is what
+an early version did with a term in both u and v. So the bend runs about one
+axis, its rate drifts slowly along the other so the sheet is faintly conical
+rather than a clean cylinder, and the only cross-wise movement is a small ripple
+near the free edges — cockle, which is what paper does after it has taken up and
+lost moisture.
+
+Paper also passes light. `transmission` goes on for sheets and off for china,
+which is most of why a sheet with a lit one behind it glows along the overlap
+instead of going flat grey. Each shape carries a pool of six variants handed out
+by index, nudged and rotated slightly against each other, because identical
+copies read as one stamp repeated down the row and a hand-stacked pile is never
+flush.
 - `src/material.js` — the plate surface: matte terracotta under a thin satin
   coat, warm sheen at grazing angles, and a procedural map of fine scratches
   and mottle so it reads as cast rather than polished.
