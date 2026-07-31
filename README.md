@@ -93,9 +93,14 @@ arrive from the bottom up, both stacks keeping their lowest slots so that both
 halves pivot on the same place. The order is by where each object sits *on
 screen*, not by its place in the sequence and not by world height — orbit
 underneath and what was the top is now the bottom, and it has to still read as
-running downwards. It is measured from where each object is actually standing,
-drag and drift included, so one pulled out of the row leaves with the height it
-now has.
+running downwards.
+
+It is measured at the **slot**, not at the object standing in it. Displacement
+is a separate gesture and must not reorder the change: pull one sheet up out of
+the middle of the stack and it is still the middle of the stack it leaves from,
+rather than jumping the queue for being the highest thing on screen. The idle
+drift is excluded for the same reason — an order that bobbed with it would
+shuffle itself while nothing was happening.
 
 ## Easing
 

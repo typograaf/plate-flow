@@ -519,9 +519,10 @@ function arrival(r, name) {
  * underneath the sequence and what was the top of it is now the bottom, and the
  * change has to run the other way to still read as running downwards.
  *
- * It is also the position each object is actually standing at, drag and drift
- * included, rather than the slot it was laid out in — pull one out of the row
- * and it leaves with the height it now has.
+ * Measured at the slot, not at the object standing in it. Displacement is a
+ * separate gesture and must not reorder the change: pull one sheet out of the
+ * middle of the stack and it is still the middle of the stack that it leaves
+ * from, rather than jumping the queue for being the highest thing on screen.
  */
 const order = [];
 const rank = new Int32Array(MAX_PLATES);
@@ -531,7 +532,7 @@ const project = new THREE.Vector3();
 function rankByHeight() {
   const n = params.count;
   for (let i = 0; i < n; i++) {
-    project.copy(livePos[i]).project(camera);
+    project.copy(restPos[i]).project(camera);
     screenY[i] = project.y; // normalised device coordinates: +1 is the top
   }
   order.length = n;
@@ -1762,6 +1763,7 @@ function animate() {
   }
 
   measureStacks();
+  rankByHeight();
   hovered = dragIndex >= 0 ? dragIndex : pickPlate();
   if (dragIndex < 0) canvas.style.cursor = hovered >= 0 ? "grab" : "";
 
@@ -1788,9 +1790,6 @@ function animate() {
       drift[i] = params.lines >= 0.5 ? 0 : Math.sin(time * 0.5 + i * 0.55) * 0.07;
       livePos[i].copy(restPos[i]).addScaledVector(UP, lift[i] + drift[i]);
     }
-    // where everything has ended up decides what counts as the top of it, so
-    // the ranking comes after the positions and before anything is hidden
-    rankByHeight();
 
     for (let i = 0; i < params.count; i++) {
       const h = lift[i];
