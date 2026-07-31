@@ -487,11 +487,16 @@ function eased(u) {
    sets what is visible from it, and picking has to agree with what it sees. */
 const standing = { paper: 0, plate: 0 };
 
+/*
+ * The curve is read once, over the whole run, and the two halves are cut out of
+ * what it gives. Easing each half separately instead would run the curve twice:
+ * a deep ease would slow to a stop at the empty middle and start again, and
+ * what is meant to be one motion would read as two.
+ */
 function measureStacks() {
-  const sheets = eased(THREE.MathUtils.clamp(params.morph * 2, 0, 1));
-  const plates = eased(THREE.MathUtils.clamp(params.morph * 2 - 1, 0, 1));
-  standing.paper = params.count * (1 - sheets);
-  standing.plate = params.count * plates;
+  const t = eased(params.morph);
+  standing.paper = params.count * (1 - THREE.MathUtils.clamp(t * 2, 0, 1));
+  standing.plate = params.count * THREE.MathUtils.clamp(t * 2 - 1, 0, 1);
 }
 
 /*

@@ -110,6 +110,11 @@ the curve in use alone.
 backwards. `y` is left alone, which is what lets a curve overshoot its end and
 come back.
 
+The curve is read **once, across the whole run**, and the two halves are cut out
+of what it gives. Easing each half separately would run the curve twice: a deep
+ease would slow to a stop at the empty middle and start again, and one motion
+would read as two.
+
 Reading it is a root find. The curve is parametric, so the x you have is not the
 t it is drawn by, and y cannot be had without solving for t first. Newton gets
 there in two or three steps wherever the curve is steep — and a deep ease is
@@ -124,17 +129,17 @@ mostly made of — an ellipse for a plate, a rectangle for a sheet — and skips
 slots standing empty.
 
 Measured as the share of frame the objects cover, stepping `change` across the
-paper half in tenths:
+**whole** run in twentieths:
 
 | `ease` | coverage, % |
 |---|---|
-| `0, 0, 1, 1` | 10.4 9.3 8.3 7.3 6.5 5.9 5.0 3.9 3.1 1.9 0 |
-| `0.86, 0, 0.18, 1` | 10.5 10.3 10.3 9.9 8.9 6.4 2.5 1.3 0 0 0 |
+| `0, 0, 1, 1` | 10.4 9.7 8.8 7.9 6.9 5.9 4.9 3.9 2.7 1.8 **0** 1.2 2.0 2.7 3.3 4.1 4.8 5.4 6.0 6.7 7.1 |
+| `0.86, 0, 0.18, 1` | 8.2 8.3 8.3 8.3 8.4 8.1 7.7 7.3 5.9 4.5 **0.3** 3.7 5.4 6.3 7.0 7.3 7.3 7.5 7.5 7.5 7.5 |
 
-Even against the default's long hold and quick middle, which is what the curve
-says it should do. And the height of what is left runs down the frame through
-the paper half and back up it through the plates, 0.44 → 0.51 → 0.43 of the way
-down.
+An even rate against a hold, one quick middle spanning the crossover, and a
+settle — one motion with the empty frame inside it, not two motions either side
+of it. And the height of what is left runs down the frame through the paper half
+and back up it through the plates, 0.44 → 0.51 → 0.43 of the way down.
 
 Stepping finely enough to resolve a single object arriving, `grow` does what it
 claims — the same crossing, in coverage per step:
