@@ -6,6 +6,15 @@
   --panel-bg: rgba(255, 255, 255, 0.42);
 }
 
+/* The backdrop is user-set, so the interface has to follow it rather than
+   assume a light page. */
+body[data-theme="dark"] {
+  --ink: #f1f2f3;
+  --ink-soft: rgba(241, 242, 243, 0.58);
+  --line: rgba(241, 242, 243, 0.24);
+  --panel-bg: rgba(18, 20, 22, 0.42);
+}
+
 * {
   box-sizing: border-box;
 }
@@ -103,6 +112,11 @@ body {
   transition: width 0.12s ease-out;
 }
 
+.status {
+  color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+
 .panel {
   position: fixed;
   z-index: 3;
@@ -180,6 +194,37 @@ input[type="range"]::-webkit-slider-thumb {
   height: 9px;
   border-radius: 50%;
   background: var(--ink);
+}
+
+.ctl-toggle input[type="checkbox"] {
+  appearance: none;
+  width: 22px;
+  height: 12px;
+  border: 1px solid var(--line);
+  background: transparent;
+  cursor: pointer;
+  position: relative;
+}
+
+.ctl-toggle input[type="checkbox"]::after {
+  content: "";
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: 8px;
+  height: 8px;
+  background: var(--line);
+  transition: transform 0.12s ease-out, background 0.12s ease-out;
+}
+
+.ctl-toggle input[type="checkbox"]:checked::after {
+  transform: translateX(10px);
+  background: var(--ink);
+}
+
+.ctl-toggle output {
+  text-align: right;
+  color: var(--ink-soft);
 }
 
 .ctl-color input[type="color"] {

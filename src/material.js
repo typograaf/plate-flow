@@ -52,22 +52,29 @@ function makeSurfaceTexture() {
   return tex;
 }
 
-export function buildPlateMaterial(color = "#cf5325") {
+/**
+ * Glazed white porcelain: bright diffuse under a thin satin coat. White is the
+ * hardest case for a rasteriser — nearly all of what you see on a white object
+ * in a real studio is light that bounced off its neighbours — so this is the
+ * material that gains the most from the path-traced pass.
+ */
+export function buildPlateMaterial(color = "#f2f0ec") {
   const surface = makeSurfaceTexture();
 
+  // No clearcoat, deliberately. It is the obvious way to get a glaze, but
+  // three-gpu-pathtracer shades a clearcoated surface black, and a material
+  // that renders differently in the two passes is worse than a slightly
+  // simpler one — the glaze comes from low roughness and sheen instead.
   return new THREE.MeshPhysicalMaterial({
     color: new THREE.Color(color),
-    roughness: 0.48,
+    roughness: 0.3,
     roughnessMap: surface,
     metalness: 0,
-    // a thin satin coat rather than a glassy one: the reference reads as
-    // finished clay, so highlights are broad and soft, never mirror-like
-    clearcoat: 0.35,
-    clearcoatRoughness: 0.32,
-    // warm sheen at grazing angles, which is what lifts the plate edges
-    sheen: 0.4,
-    sheenRoughness: 0.5,
-    sheenColor: new THREE.Color("#ffb489"),
+    ior: 1.5,
+    specularIntensity: 1,
+    sheen: 0.3,
+    sheenRoughness: 0.55,
+    sheenColor: new THREE.Color("#fff0e2"),
     envMapIntensity: 1.0,
     side: THREE.FrontSide,
   });

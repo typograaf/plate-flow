@@ -6,7 +6,7 @@
     <title>Plate Flow</title>
     <link
       rel="icon"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%23cf5325'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%23a03616'/%3E%3C/svg%3E"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%23f0eeea'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%23c9c6c0'/%3E%3C/svg%3E"
     />
     <link rel="stylesheet" href="/src/style.css" />
   </head>
@@ -28,6 +28,7 @@
         <span class="brush-unit">plates</span>
       </div>
       <div class="brush-bar"><i id="brushFill"></i></div>
+      <div class="status" id="status">live</div>
     </div>
 
     <aside class="panel" id="panel">
@@ -74,9 +75,19 @@
           <output id="bounceOut">0.55</output>
         </label>
         <label class="ctl ctl-color">
-          <span>colour</span>
-          <input type="color" id="color" value="#cf5325" />
-          <output id="colorOut">#cf5325</output>
+          <span>plates</span>
+          <input type="color" id="color" value="#f2f0ec" />
+          <output id="colorOut">#f2f0ec</output>
+        </label>
+        <label class="ctl ctl-color">
+          <span>backdrop</span>
+          <input type="color" id="bg" value="#d9dbdc" />
+          <output id="bgOut">#d9dbdc</output>
+        </label>
+        <label class="ctl ctl-toggle">
+          <span>trace</span>
+          <input type="checkbox" id="trace" checked />
+          <output for="trace">when idle</output>
         </label>
       </div>
     </aside>

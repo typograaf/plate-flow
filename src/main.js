@@ -6,8 +6,16 @@ import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { GTAOPass } from "three/examples/jsm/postprocessing/GTAOPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
+import { WebGLPathTracer } from "three-gpu-pathtracer";
 
-import { buildEnvironment, buildBackdrop, buildLights, fitLights } from "./environment.js";
+import {
+  buildEnvironment,
+  buildBackdrop,
+  setBackdropColor,
+  buildLights,
+  setLightMode,
+  fitLights,
+} from "./environment.js";
 import { buildPlateMaterial } from "./material.js";
 import { computeLayout, layoutBounds, defaultView } from "./layout.js";
 
@@ -23,7 +31,8 @@ const params = {
   thick: 2.0,
   brush: 3,
   bounce: 0.55,
-  color: "#cf5325",
+  color: "#f2f0ec",
+  bg: "#d9dbdc",
 };
 
 const BRUSH_MIN = 0;
@@ -41,7 +50,7 @@ renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.05;
+renderer.toneMappingExposure = 0.95;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 
 const scene = new THREE.Scene();
@@ -57,13 +66,13 @@ controls.zoomSpeed = 0.8;
 controls.minPolarAngle = 0.25;
 controls.maxPolarAngle = Math.PI - 0.35;
 
-const backdrop = buildBackdrop();
-scene.add(backdrop);
+const env = buildEnvironment(renderer, scene);
+const backdrop = buildBackdrop(scene, params.bg);
 const lights = buildLights(scene);
-buildEnvironment(renderer, scene);
+setLightMode(lights, "live");
 
 /* Multisampled target: without it the composer resolves the scene at 1x and
-   every plate edge crawls, which is most of what reads as "not rendered". */
+   every plate edge crawls. */
 const renderTarget = new THREE.WebGLRenderTarget(
   Math.floor(window.innerWidth * renderer.getPixelRatio()),
   Math.floor(window.innerHeight * renderer.getPixelRatio()),
@@ -72,15 +81,13 @@ const renderTarget = new THREE.WebGLRenderTarget(
 const composer = new EffectComposer(renderer, renderTarget);
 composer.addPass(new RenderPass(scene, camera));
 
-/* Ground-truth ambient occlusion. Stacked plates shade each other in the
-   reference and no shadow map resolves contact that tight. */
+/* Ground-truth ambient occlusion, standing in for the light the raster path
+   cannot bounce. Radius spans a couple of plates so depth inside the stack
+   darkens, rather than only the hairline contacts. */
 const gtao = new GTAOPass(scene, camera, window.innerWidth, window.innerHeight);
 gtao.output = GTAOPass.OUTPUT.Default;
 gtao.blendIntensity = 1.0;
 gtao.updateGtaoMaterial({
-  // radius spans a couple of plates, so the deeper a point sits inside the
-  // stack the darker it goes — that gradient is the depth cue, not the
-  // hairline contact darkening a small radius gives
   radius: 3.0,
   distanceExponent: 1.0,
   thickness: 2.5,
@@ -93,12 +100,39 @@ composer.addPass(gtao);
 
 const bloom = new UnrealBloomPass(
   new THREE.Vector2(window.innerWidth, window.innerHeight),
-  0.16, // strength
-  0.8, // radius
-  0.94 // threshold
+  0.14,
+  0.8,
+  0.95
 );
 composer.addPass(bloom);
 composer.addPass(new OutputPass());
+
+/**
+ * The path tracer takes over once nothing has moved for a moment. It keeps
+ * rasterising underneath and cross-fades its own result in on top, so the
+ * hand-off is a sharpening rather than a cut.
+ */
+const pathTracer = new WebGLPathTracer(renderer);
+pathTracer.bounces = 5;
+pathTracer.filterGlossyFactor = 0.5;
+// on a 2x display a full-resolution sample is four times the work, which is
+// long enough per frame to feel like a stall — trade a little sharpness back
+pathTracer.renderScale = Math.min(1, 1.5 / renderer.getPixelRatio());
+pathTracer.tiles.set(2, 2);
+pathTracer.minSamples = 2;
+pathTracer.fadeDuration = 450;
+pathTracer.dynamicLowRes = true;
+pathTracer.lowResScale = 0.35;
+pathTracer.rasterizeScene = true;
+pathTracer.rasterizeSceneCallback = () => composer.render();
+
+const IDLE_MS = 320;
+let mode = "live"; // "live" | "tracing"
+let tracingEnabled = true;
+let geoDirty = true; // plate transforms changed since the last BVH build
+let camDirty = true;
+let idleSince = 0;
+let prepShown = false;
 
 // ------------------------------------------------------------------ plates --
 
@@ -111,11 +145,15 @@ const lift = new Float32Array(MAX_PLATES);
 const liftVel = new Float32Array(MAX_PLATES);
 const target = new Float32Array(MAX_PLATES);
 
-let plates = null;
+/* Separate meshes rather than one InstancedMesh: the BVH the path tracer
+   builds does not expand instances, and 96 draw calls cost nothing here. */
+const plateGroup = new THREE.Group();
+scene.add(plateGroup);
+const plates = [];
+
 let plateRadius = 1.07;
 let hovered = -1;
 
-const dummy = new THREE.Object3D();
 const tmpQuat = new THREE.Quaternion();
 const tiltAxis = new THREE.Vector3(1, 0, 0);
 
@@ -138,22 +176,15 @@ new GLTFLoader().load("/plate.glb", (gltf) => {
       geometry.boundingBox.max.z - geometry.boundingBox.min.z
     ) / 2;
 
-  plates = new THREE.InstancedMesh(geometry, material, MAX_PLATES);
-  plates.castShadow = true;
-  plates.receiveShadow = true;
-  plates.frustumCulled = false;
-  plates.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-
-  // barely-there per-plate tonal variation, as in the reference
-  const c = new THREE.Color();
   for (let i = 0; i < MAX_PLATES; i++) {
-    const v = 0.95 + Math.random() * 0.1;
-    c.setRGB(v, v, v);
-    plates.setColorAt(i, c);
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.visible = i < params.count;
+    plateGroup.add(mesh);
+    plates.push(mesh);
   }
-  plates.instanceColor.needsUpdate = true;
 
-  scene.add(plates);
   rebuild(true);
 });
 
@@ -167,7 +198,7 @@ function rebuild(frameCamera = false) {
     lift[i] = 0;
     liftVel[i] = 0;
   }
-  if (plates) plates.count = params.count;
+  for (let i = 0; i < plates.length; i++) plates[i].visible = i < params.count;
 
   const { center, radius, axis, side } = layoutBounds(restPos, params.count, plateRadius);
   fitLights(lights, center, radius);
@@ -195,6 +226,7 @@ function rebuild(frameCamera = false) {
       THREE.MathUtils.clamp(fitted * view.zoom, controls.minDistance, controls.maxDistance)
     );
   controls.update();
+  markChanged();
 }
 
 const fitRight = new THREE.Vector3();
@@ -242,6 +274,18 @@ let dragIndex = -1;
 let dragAmount = 0;
 let dragGrab = 0;
 
+/** Anything that invalidates the converged image comes through here. */
+function markChanged(geometry = true) {
+  if (geometry) geoDirty = true;
+  camDirty = true;
+  idleSince = 0;
+  prepShown = false;
+  if (mode === "tracing") {
+    mode = "live";
+    setLightMode(lights, "live");
+  }
+}
+
 function setPointer(e) {
   pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
   pointer.y = -(e.clientY / window.innerHeight) * 2 + 1;
@@ -273,6 +317,7 @@ canvas.addEventListener("pointerdown", (e) => {
   if (e.button !== 0) return;
   setPointer(e);
   const index = pickPlate();
+  markChanged();
   if (index < 0) return; // empty space: let OrbitControls take the drag
 
   dragIndex = index;
@@ -291,6 +336,7 @@ canvas.addEventListener("pointermove", (e) => {
     -plateRadius * 6,
     plateRadius * 10
   );
+  markChanged();
 });
 
 function endDrag(e) {
@@ -299,6 +345,7 @@ function endDrag(e) {
   dragAmount = 0;
   controls.enabled = true;
   canvas.style.cursor = "";
+  markChanged();
   if (e && e.pointerId !== undefined && canvas.hasPointerCapture(e.pointerId)) {
     canvas.releasePointerCapture(e.pointerId);
   }
@@ -342,7 +389,7 @@ const PLATE_Z = new THREE.Vector3(0, 0, 1);
  * overlap, the nearest to the camera is the one you are looking at.
  */
 function pickPlate() {
-  if (!plates || !pointerInside) return -1;
+  if (!plates.length || !pointerInside) return -1;
 
   let best = -1;
   let bestDepth = Infinity;
@@ -398,11 +445,16 @@ function brushWeight(distance) {
 
 const brushValue = document.getElementById("brushValue");
 const brushFill = document.getElementById("brushFill");
+const statusEl = document.getElementById("status");
 
 function updateBrushHud() {
   const affected = Math.min(params.count, 2 * Math.floor(Math.max(params.brush, 0.5)) + 1);
   brushValue.textContent = affected;
   brushFill.style.width = `${(params.brush / BRUSH_MAX) * 100}%`;
+}
+
+function setStatus(text) {
+  if (statusEl.textContent !== text) statusEl.textContent = text;
 }
 
 const panel = document.getElementById("panel");
@@ -420,8 +472,10 @@ function readHash() {
     const raw = hash.get(key);
     if (raw !== null && Number.isFinite(parseFloat(raw))) params[key] = parseFloat(raw);
   }
-  const color = hash.get("color");
-  if (color) params.color = color.startsWith("#") ? color : `#${color}`;
+  for (const key of ["color", "bg"]) {
+    const value = hash.get(key);
+    if (value) params[key] = value.startsWith("#") ? value : `#${value}`;
+  }
 
   const az = parseFloat(hash.get("az"));
   const pol = parseFloat(hash.get("pol"));
@@ -440,6 +494,7 @@ function writeHash() {
     const hash = new URLSearchParams();
     for (const key of NUMERIC_KEYS) hash.set(key, String(params[key]));
     hash.set("color", params.color.replace("#", ""));
+    hash.set("bg", params.bg.replace("#", ""));
     const offset = new THREE.Vector3().subVectors(camera.position, controls.target);
     const spherical = new THREE.Spherical().setFromVector3(offset);
     hash.set("az", spherical.theta.toFixed(3));
@@ -467,6 +522,7 @@ function bindSlider(id, key, format, needsRebuild = true) {
     params[key] = parseFloat(input.value);
     out.textContent = format(params[key]);
     if (needsRebuild) rebuild();
+    else markChanged();
     updateBrushHud();
     writeHash();
   });
@@ -483,16 +539,43 @@ bindSlider("thick", "thick", f2, false);
 bindSlider("brush", "brush", (v) => v.toFixed(1), false);
 bindSlider("bounce", "bounce", f2, false);
 
-const colorInput = document.getElementById("color");
-const colorOut = document.getElementById("colorOut");
-colorInput.value = params.color;
-colorOut.textContent = params.color;
-material.color.set(params.color);
-colorInput.addEventListener("input", () => {
-  params.color = colorInput.value;
-  colorOut.textContent = colorInput.value;
-  material.color.set(colorInput.value);
-  writeHash();
+function bindColor(id, key, apply) {
+  const input = document.getElementById(id);
+  const out = document.getElementById(`${id}Out`);
+  input.value = params[key];
+  out.textContent = params[key];
+  apply(params[key]);
+  input.addEventListener("input", () => {
+    params[key] = input.value;
+    out.textContent = input.value;
+    apply(input.value);
+    markChanged(false);
+    writeHash();
+  });
+}
+
+const themeColor = new THREE.Color();
+
+/** Flip the interface to light-on-dark when the backdrop gets dark. */
+function applyTheme(value) {
+  themeColor.set(value);
+  const luminance =
+    0.2126 * themeColor.r + 0.7152 * themeColor.g + 0.0722 * themeColor.b;
+  document.body.dataset.theme = luminance < 0.16 ? "dark" : "light";
+}
+
+bindColor("color", "color", (value) => material.color.set(value));
+bindColor("bg", "bg", (value) => {
+  setBackdropColor(backdrop, value);
+  applyTheme(value);
+});
+
+const traceToggle = document.getElementById("trace");
+traceToggle.checked = tracingEnabled;
+traceToggle.addEventListener("change", () => {
+  tracingEnabled = traceToggle.checked;
+  markChanged();
+  if (!tracingEnabled) setStatus("live");
 });
 
 updateBrushHud();
@@ -502,15 +585,46 @@ controls.addEventListener("change", () => {
   // the arrangement refits without throwing away how far in they had come
   view.zoom = THREE.MathUtils.clamp(camera.position.distanceTo(controls.target) / fitted, 0.2, 3);
 });
+controls.addEventListener("start", () => markChanged(false));
 controls.addEventListener("end", writeHash);
 
 // -------------------------------------------------------------------- loop --
 
 const clock = new THREE.Clock();
 
+function settled() {
+  if (dragIndex >= 0) return false;
+  for (let i = 0; i < params.count; i++) {
+    if (Math.abs(liftVel[i]) > 1e-3 || Math.abs(lift[i] - target[i]) > 1e-3) return false;
+  }
+  return true;
+}
+
+/** Hand the current, now-static scene to the path tracer. */
+function startTracing() {
+  setLightMode(lights, "traced");
+
+  // the tracer wants the raw equirect environment; the raster path wants the
+  // PMREM-filtered one, so swap around the handover and put it straight back
+  scene.environment = env.equirect;
+  if (geoDirty) {
+    pathTracer.setScene(scene, camera);
+  } else {
+    pathTracer.updateLights();
+    pathTracer.updateCamera();
+  }
+  scene.environment = env.filtered;
+
+  geoDirty = false;
+  camDirty = false;
+  mode = "tracing";
+  prepShown = false;
+}
+
 function animate() {
   const dt = Math.min(clock.getDelta(), 1 / 30);
   const time = clock.elapsedTime;
+  const now = performance.now();
 
   hovered = dragIndex >= 0 ? dragIndex : pickPlate();
   if (dragIndex < 0) canvas.style.cursor = hovered >= 0 ? "grab" : "";
@@ -525,26 +639,56 @@ function animate() {
     lift[i] += liftVel[i] * dt;
   }
 
-  if (plates) {
+  const cameraMoved = controls.update();
+  if (cameraMoved) camDirty = true;
+  if (!settled()) markChanged();
+
+  // Transforms are only touched in live mode: the idle drift has to stop for
+  // the tracer to have anything static to converge on.
+  if (mode === "live") {
     for (let i = 0; i < params.count; i++) {
       const float = Math.sin(time * 0.5 + i * 0.55) * 0.07;
       const h = lift[i];
+      const mesh = plates[i];
+      if (!mesh) break;
 
-      dummy.position.copy(restPos[i]).addScaledVector(UP, h + float);
-      livePos[i].copy(dummy.position);
+      mesh.position.copy(restPos[i]).addScaledVector(UP, h + float);
+      livePos[i].copy(mesh.position);
       // displaced plates lean and swell a hair, so a pull reads as a gesture
       tmpQuat.setFromAxisAngle(tiltAxis, h * 0.05 + float * 0.12);
-      dummy.quaternion.copy(restQuat[i]).multiply(tmpQuat);
+      mesh.quaternion.copy(restQuat[i]).multiply(tmpQuat);
       const s = 1 + h * 0.012;
-      dummy.scale.set(s, s * params.thick, s);
-      dummy.updateMatrix();
-      plates.setMatrixAt(i, dummy.matrix);
+      mesh.scale.set(s, s * params.thick, s);
     }
-    plates.instanceMatrix.needsUpdate = true;
   }
 
-  controls.update();
-  composer.render();
+  const busy = dragIndex >= 0 || cameraMoved || !settled();
+  if (busy) {
+    idleSince = 0;
+    prepShown = false;
+  } else if (idleSince === 0) {
+    idleSince = now;
+  }
+
+  if (mode === "tracing") {
+    pathTracer.renderSample();
+    setStatus(`path traced · ${Math.round(pathTracer.samples)} samples`);
+  } else {
+    composer.render();
+    if (tracingEnabled && plates.length && idleSince && now - idleSince > IDLE_MS) {
+      // show the notice on one frame, build the BVH on the next, so the
+      // pause is explained rather than silent
+      if (!prepShown) {
+        prepShown = true;
+        setStatus("preparing path trace");
+      } else {
+        startTracing();
+      }
+    } else {
+      setStatus(tracingEnabled ? "live" : "live · path tracing off");
+    }
+  }
+
   requestAnimationFrame(animate);
 }
 animate();
@@ -558,7 +702,8 @@ function onResize() {
   camera.updateProjectionMatrix();
   renderer.setSize(w, h);
   composer.setSize(w, h);
-  backdrop.material.uniforms.aspect.value = w / h;
+  pathTracer.updateCamera();
+  markChanged(false);
 }
 window.addEventListener("resize", onResize);
 onResize();

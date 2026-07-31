@@ -36,7 +36,9 @@ the damping ratio, from a dead-stop settle to a loose overshoot.
 | `thickness` | scales the plate through its own axis |
 | `brush` | how far the wave reaches either side of the dragged plate |
 | `bounce` | spring damping, 0 = critically damped, 1 = springy |
-| `colour` | plate base colour |
+| `plates` (colour) | plate base colour |
+| `backdrop` | background colour; the interface flips to light-on-dark when it gets dark |
+| `trace` | path-trace once nothing has moved for a moment |
 
 Every setting, plus the brush size and camera angle, lives in the URL hash — an
 arrangement you like is just a link.
@@ -52,17 +54,40 @@ arrangement you like is just a link.
   environment (mostly dark with one dominant softbox, which is what keeps the
   colour saturated instead of washing out), the screen-space gradient backdrop,
   and the lights, whose positions and shadow frustum refit to the layout.
-- `src/main.js` — instancing, picking, springs, the render pipeline, and the loop.
+- `src/main.js` — the plates, picking, springs, both render paths, and the loop.
 
-The pipeline is a multisampled `EffectComposer` (without MSAA on the composer
-target the scene resolves at 1x and every plate edge crawls), then GTAO, a light
-bloom, and an output pass carrying ACES and the colour-space conversion. The
-lighting is deliberately lopsided: the shadow-casting directional light is the
-dominant source, because an area light doing most of the work looks flat and
-shadowless no matter how good the shadow map is. A warm low light stands in for
-the inter-reflection between plates that rasterising cannot produce.
+## Two renderers
 
-All the plates are one `InstancedMesh`, so the count is free. Picking does not
+While anything is moving, the scene rasterises: a multisampled `EffectComposer`
+(without MSAA on the composer target the scene resolves at 1x and every plate
+edge crawls), then GTAO, a light bloom, and an output pass carrying ACES and the
+colour-space conversion.
+
+Once nothing has moved for a third of a second, `three-gpu-pathtracer` takes
+over and accumulates samples until you touch something again. It keeps
+rasterising underneath and cross-fades its result in, so the hand-off reads as
+sharpening rather than a cut. The idle drift stops while it converges — it needs
+something static to accumulate on.
+
+Each path needs its own light rig for the same look. Rasterising, the
+shadow-casting directional light has to dominate, since an area light doing most
+of the work leaves the image flat and shadowless, and an extra warm light stands
+in for inter-reflection. Path tracing, the environment is a real light source,
+shadows come out soft on their own, and light genuinely bounces — so the fakes
+come off and the hard key drops right back, or everything doubles up.
+
+Three things that cost time and are easy to trip over again:
+
+- The path tracer reads environment pixels directly to build its
+  importance-sampling tables, so the environment has to be a `DataTexture`. A
+  `CanvasTexture` has no `image.data` and throws.
+- It shades a **clearcoated** material black. That is the obvious way to get a
+  glaze, and it silently produces black plates; the glaze here comes from low
+  roughness and sheen instead.
+- `InstancedMesh` is not expanded by the BVH builder, so the plates are
+  separate meshes. At this count the draw calls cost nothing.
+
+Picking does not
 raycast triangles: a plate projects to an ellipse on screen, and the cursor is
 over it when its offset expressed in that ellipse's basis lands inside the unit
 circle — exact at any camera angle, and cheap enough to run every frame.
@@ -85,14 +110,13 @@ origin, and export a GLB with `+Y up` and no materials.
 The hash carries everything, so these are just links:
 
 - helix, close to the stacked reference —
-  `#count=40&spread=0.3&curve=1&rise=6&tilt=25&thick=2&brush=3&bounce=0.55&color=cf5325`
+  `#count=40&spread=0.3&curve=1&rise=6&tilt=25&thick=2&brush=3&bounce=0.55`
 - tight ring — `#count=44&spread=0.26&curve=1&rise=0&tilt=45&thick=2.4`
-- straight row — `#count=20&spread=0.42&curve=0.06&rise=0&tilt=22&thick=2`
+- white on near-black — `#count=20&spread=0.42&curve=0.06&tilt=22&color=f2f0ec&bg=2b2f33`
 
-## Where the renderer stops
+## Cost
 
-This is rasterised, so there is no global illumination: light does not actually
-bounce between the plates. That is the remaining gap against a Cycles render,
-and it is faked here with a warm bounce light plus AO. If it needs to close,
-the answer is path tracing (`three-gpu-pathtracer`) running while the scene is
-idle and dropping back to the raster path the moment anything moves.
+Path tracing is the expensive part. Samples render at reduced scale on high-DPI
+displays and in four tiles, so no single frame blocks for long, and the BVH is
+rebuilt only when the plates have actually moved. Turn `trace` off in the panel
+to stay on the raster path.
