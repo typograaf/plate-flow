@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Plate Flow</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%23f0eeea'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%23c9c6c0'/%3E%3C/svg%3E"
+    />
+    <script type="module" crossorigin src="./assets/index-BHtCIbAv.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-Btl4HqYQ.css">
+  </head>
+  <body>
+    <canvas id="stage"></canvas>
+
+    <header class="hud hud-tl">
+      <span class="title">Plate&nbsp;Flow</span>
+      <span class="sub"
+        >drag a plate to displace &middot; shift&#8209;scroll to resize the brush &middot; scroll to
+        zoom &middot; drag the background to orbit</span
+      >
+    </header>
+
+    <div class="hud hud-bl brush">
+      <div class="brush-row">
+        <span class="brush-label">brush</span>
+        <span class="brush-value" id="brushValue">7</span>
+        <span class="brush-unit">plates</span>
+      </div>
+      <div class="brush-bar"><i id="brushFill"></i></div>
+      <div class="status" id="status">live</div>
+    </div>
+
+    <aside class="panel" id="panel">
+      <button class="panel-toggle" id="panelToggle" aria-expanded="true">controls</button>
+      <div class="panel-body" id="panelBody">
+        <!--
+          Ten groups, each folding on its own. Forty controls in one scroll is a
+          list to be searched rather than a panel to be worked in, and the ones
+          you want at any moment are a handful from the same group.
+        -->
+        <section class="fold" data-fold="object">
+          <button type="button" class="fold-head">object</button>
+          <div class="fold-body">
+            <label class="ctl ctl-select">
+              <span>object</span>
+              <select id="shape">
+                <option value="1">plate</option>
+                <option value="0">paper</option>
+              </select>
+            </label>
+            <label class="ctl" data-needs="paper">
+              <span>curl</span>
+              <input type="range" id="curl" min="0" max="1.5" step="0.01" value="0.5" />
+              <output id="curlOut">0.50</output>
+            </label>
+            <label class="ctl">
+              <span>thickness</span>
+              <input type="range" id="thick" min="0.4" max="4" step="0.05" value="2.0" />
+              <output id="thickOut">2.00</output>
+            </label>
+            <label class="ctl ctl-color">
+              <span>colour</span>
+              <input type="color" id="color" value="#f2f0ec" />
+              <output id="colorOut">#f2f0ec</output>
+            </label>
+            <label class="ctl">
+              <span>roughness</span>
+              <input type="range" id="roughness" min="0.02" max="1" step="0.01" value="0.3" />
+              <output id="roughnessOut">0.30</output>
+            </label>
+            <label class="ctl">
+              <span>detail</span>
+              <input type="range" id="detail" min="0" max="1" step="0.01" value="0.35" />
+              <output id="detailOut">0.35</output>
+            </label>
+          </div>
+        </section>
+
+        <section class="fold" data-fold="sequence">
+          <button type="button" class="fold-head">sequence</button>
+          <div class="fold-body">
+            <label class="ctl">
+              <span>count</span>
+              <input type="range" id="count" min="8" max="96" step="1" value="20" />
+              <output id="countOut">20</output>
+            </label>
+            <label class="ctl">
+              <span>spread</span>
+              <input type="range" id="spread" min="0.14" max="1.2" step="0.01" value="0.42" />
+              <output id="spreadOut">0.42</output>
+            </label>
+            <label class="ctl">
+              <span>curve</span>
+              <input type="range" id="curve" min="0" max="1" step="0.005" value="0.06" />
+              <output id="curveOut">0.06</output>
+            </label>
+            <label class="ctl">
+              <span>rise</span>
+              <input type="range" id="rise" min="0" max="6" step="0.05" value="0" />
+              <output id="riseOut">0.00</output>
+            </label>
+            <label class="ctl">
+              <span>tilt</span>
+              <input type="range" id="tilt" min="-70" max="70" step="1" value="22" />
+              <output id="tiltOut">22&deg;</output>
+            </label>
+            <label class="ctl">
+              <span>twist</span>
+              <input type="range" id="twist" min="-360" max="360" step="5" value="0" />
+              <output id="twistOut">0&deg;</output>
+            </label>
+          </div>
+        </section>
+
+        <section class="fold" data-fold="change">
+          <button type="button" class="fold-head">change</button>
+          <div class="fold-body">
+            <label class="ctl">
+              <span>change</span>
+              <input type="range" id="morph" min="0" max="1" step="0.002" value="1" />
+              <output id="morphOut">plates</output>
+            </label>
+            <label class="ctl ctl-text">
+              <span>ease</span>
+              <input
+                type="text"
+                id="ease"
+                spellcheck="false"
+                value="0.86, 0, 0.18, 1"
+                title="A cubic bezier, as Figma and CSS write it: x1, y1, x2, y2"
+              />
+            </label>
+            <canvas class="ease-curve" id="easeCurve" width="384" height="112"></canvas>
+            <label class="ctl">
+              <span>grow</span>
+              <input type="range" id="grow" min="0" max="1" step="0.01" value="0.35" />
+              <output id="growOut">0.35</output>
+            </label>
+            <label class="ctl">
+              <span>seconds</span>
+              <input type="range" id="seconds" min="0.5" max="12" step="0.1" value="3.2" />
+              <output id="secondsOut">3.2s</output>
+            </label>
+            <div class="row">
+              <button type="button" id="play">play</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="fold" data-fold="drag">
+          <button type="button" class="fold-head">drag</button>
+          <div class="fold-body">
+            <label class="ctl">
+              <span>brush</span>
+              <input type="range" id="brush" min="0" max="16" step="0.5" value="3" />
+              <output id="brushOut">3.0</output>
+            </label>
+            <label class="ctl">
+              <span>bounce</span>
+              <input type="range" id="bounce" min="0" max="1" step="0.01" value="0.55" />
+              <output id="bounceOut">0.55</output>
+            </label>
+            <div class="row">
+              <button type="button" id="resetOffsets">reset positions</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="fold" data-fold="light">
+          <button type="button" class="fold-head">light</button>
+          <div class="fold-body">
+            <label class="ctl">
+              <span>key</span>
+              <input type="range" id="key" min="0" max="8" step="0.05" value="4.2" />
+              <output id="keyOut">4.20</output>
+            </label>
+            <label class="ctl">
+              <span>angle</span>
+              <input type="range" id="angle" min="-180" max="180" step="1" value="-125" />
+              <output id="angleOut">-125&deg;</output>
+            </label>
+            <label class="ctl">
+              <span>height</span>
+              <input type="range" id="height" min="-20" max="85" step="1" value="35" />
+              <output id="heightOut">35&deg;</output>
+            </label>
+            <label class="ctl">
+              <span>softness</span>
+              <input type="range" id="softness" min="0" max="1" step="0.01" value="0.4" />
+              <output id="softnessOut">0.40</output>
+            </label>
+            <label class="ctl">
+              <span>warmth</span>
+              <input type="range" id="warmth" min="0" max="1" step="0.01" value="0.64" />
+              <output id="warmthOut">0.64</output>
+            </label>
+            <label class="ctl">
+              <span>ambient</span>
+              <input type="range" id="ambient" min="0" max="2" step="0.01" value="0.48" />
+              <output id="ambientOut">0.48</output>
+            </label>
+            <label class="ctl">
+              <span>exposure</span>
+              <input type="range" id="exposure" min="0.2" max="2" step="0.01" value="1" />
+              <output id="exposureOut">1.00</output>
+            </label>
+            <label class="ctl ctl-color">
+              <span>backdrop</span>
+              <input type="color" id="bg" value="#d9dbdc" />
+              <output id="bgOut">#d9dbdc</output>
+            </label>
+          </div>
+        </section>
+
+        <section class="fold" data-fold="render">
+          <button type="button" class="fold-head">render</button>
+          <div class="fold-body">
+            <label class="ctl ctl-toggle">
+              <span>trace</span>
+              <input type="checkbox" id="trace" checked />
+              <output for="trace">when idle</output>
+            </label>
+            <label class="ctl" data-needs="traced">
+              <span>bounces</span>
+              <input type="range" id="bounces" min="1" max="8" step="1" value="4" />
+              <output id="bouncesOut">4</output>
+            </label>
+            <label class="ctl" data-needs="traced">
+              <span>denoise</span>
+              <input type="range" id="denoise" min="0" max="1" step="0.01" value="0.7" />
+              <output id="denoiseOut">0.70</output>
+            </label>
+          </div>
+        </section>
+
+        <section class="fold" data-fold="lines">
+          <button type="button" class="fold-head">lines</button>
+          <div class="fold-body">
+            <label class="ctl ctl-select">
+              <span>lines</span>
+              <select id="lines">
+                <option value="0">off</option>
+                <option value="1">lines only</option>
+                <option value="2">over render</option>
+              </select>
+            </label>
+            <label class="ctl" data-needs="lines">
+              <span>width</span>
+              <input type="range" id="lineWidth" min="0.5" max="4" step="0.1" value="1" />
+              <output id="lineWidthOut">1.00</output>
+            </label>
+            <label class="ctl" data-needs="lines">
+              <span>edges</span>
+              <input type="range" id="edges" min="0" max="3" step="0.02" value="0.5" />
+              <output id="edgesOut">0.50</output>
+            </label>
+            <label class="ctl" data-needs="lines">
+              <span>creases</span>
+              <input type="range" id="creases" min="0" max="3" step="0.05" value="0.6" />
+              <output id="creasesOut">0.60</output>
+            </label>
+            <label class="ctl" data-needs="lines">
+              <span>min length</span>
+              <input type="range" id="minLine" min="0" max="60" step="1" value="14" />
+              <output id="minLineOut">14px</output>
+            </label>
+            <label class="ctl ctl-color" data-needs="lines">
+              <span>ink</span>
+              <input type="color" id="ink" value="#141a1e" />
+              <output id="inkOut">#141a1e</output>
+            </label>
+          </div>
+        </section>
+
+        <section class="fold" data-fold="export">
+          <button type="button" class="fold-head">export</button>
+          <div class="fold-body">
+            <label class="ctl ctl-select">
+              <span>aspect</span>
+              <select id="aspect">
+                <option value="0">window</option>
+                <option value="1">1:1</option>
+                <option value="0.8">4:5</option>
+                <option value="1.25">5:4</option>
+                <option value="1.5">3:2</option>
+                <option value="1.7778">16:9</option>
+                <option value="2.3333">21:9</option>
+              </select>
+            </label>
+            <label class="ctl ctl-select">
+              <span>format</span>
+              <select id="format">
+                <option value="0">png</option>
+                <option value="1">svg lines</option>
+              </select>
+            </label>
+            <label class="ctl ctl-select" data-needs="pixels">
+              <span>engine</span>
+              <select id="engine">
+                <option value="0">path traced</option>
+                <option value="1">raster</option>
+              </select>
+            </label>
+            <label class="ctl">
+              <span>width</span>
+              <input type="range" id="width" min="640" max="6000" step="80" value="2400" />
+              <output id="widthOut">2400</output>
+            </label>
+            <label class="ctl" data-needs="pixels">
+              <span>oversample</span>
+              <input type="range" id="over" min="1" max="3" step="1" value="2" />
+              <output id="overOut">2x</output>
+            </label>
+            <label class="ctl" data-needs="samples">
+              <span>samples</span>
+              <input type="range" id="shots" min="100" max="6000" step="100" value="1500" />
+              <output id="shotsOut">1500</output>
+            </label>
+            <label class="ctl ctl-toggle">
+              <span>alpha</span>
+              <input type="checkbox" id="alpha" checked />
+              <output for="alpha">no backdrop</output>
+            </label>
+            <div class="row">
+              <button type="button" id="exportImage">render</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="fold" data-fold="settings">
+          <button type="button" class="fold-head">settings</button>
+          <div class="fold-body">
+            <div class="row">
+              <input
+                type="text"
+                id="settings"
+                spellcheck="false"
+                aria-label="settings string"
+                title="Copy this to keep the current setup, or paste one in and press enter"
+              />
+              <button type="button" id="copySettings">copy</button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </aside>
+
+  </body>
+</html>

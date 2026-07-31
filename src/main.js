@@ -337,7 +337,8 @@ function activeShape() {
   return params.morph >= 0.5 ? shapes.plate : shapes.paper;
 }
 
-new GLTFLoader().load("/plate.glb", (gltf) => {
+// resolved against wherever the page is served from, not the domain root
+new GLTFLoader().load(new URL("plate.glb", document.baseURI).href, (gltf) => {
   let geometry = null;
   gltf.scene.traverse((o) => {
     if (o.isMesh && !geometry) {
